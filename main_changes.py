@@ -2,7 +2,7 @@
 Delhi AQI pipeline
 1. Data cleaning / anomaly fixing
 2. Feature engineering
-3. AQI target construction + Random Forest model
+3. AQI target construction and horizon-specific model training
 """
 
 import argparse
@@ -13,12 +13,19 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.base import clone
+from sklearn.compose import TransformedTargetRegressor
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
+from sklearn.inspection import permutation_importance
+from sklearn.kernel_approximation import Nystroem
+from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_absolute_error, r2_score
 from sklearn.model_selection import train_test_split
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
-from forecast import (POLLUTANTS, WEATHER, engineer_features, issued_weather,
-                      model_inputs, read_weather_history, save_model)
+from forecast import (POLLUTANTS, WEATHER, engineer_features, forecast_inputs, issued_weather,
+                      particulate_aqi, read_weather_history, save_model)
 
 # ============================================================
 # CONSTANTS
@@ -326,7 +333,7 @@ print("\nSaved → delhi_aqi_feature_engineered.csv")
 # ============================================================
 target_col = f"aqi_t_plus_{FORECAST_HORIZON}h"
 lead = pd.Timedelta(hours=FORECAST_HORIZON)
-cleaned_aqi = model_inputs(df)["aqi_now"]
+cleaned_aqi = particulate_aqi(df.set_index("date"))
 
 # Offline interpolation can use future readings. Forecasts use raw sensor
 # windows, and evaluation requires a PM observation at the target hour.
@@ -334,7 +341,7 @@ readings = pd.read_csv("delhi_aqi.csv", parse_dates=["date"]).set_index("date")
 readings = readings[POLLUTANTS].sort_index().asfreq("h")
 observed_pm = readings[["pm2_5", "pm10"]].notna().all(axis=1)
 complete = readings.notna().all(axis=1).rolling(25).sum().eq(25)
-X = model_inputs(engineer_features(readings.reset_index())).loc[complete]
+X = forecast_inputs(readings, FORECAST_HORIZON).loc[complete]
 targets = cleaned_aqi.where(observed_pm).reindex(X.index + lead)
 y = pd.Series(targets.to_numpy(), index=X.index, name=target_col)
 X, y = X.loc[y.notna()], y.dropna()
@@ -361,10 +368,15 @@ X_train, y_train = X_train.loc[before_test], y_train.loc[before_test]
 if X_train.empty:
     parser.error("too few training hours before the test period")
 
-# No feature scaling: RandomForestRegressor splits on relative order, not
-# magnitude, so StandardScaler here would have zero effect on predictions
-# or feature importances — just extra work.
-model = RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1)
+if FORECAST_HORIZON == 1:
+    model = HistGradientBoostingRegressor(max_iter=300, max_leaf_nodes=15,
+                                          l2_regularization=2, early_stopping=False, random_state=42)
+elif FORECAST_HORIZON == 24:
+    regression = make_pipeline(StandardScaler(), Nystroem(gamma=0.015, n_components=350,
+                                                           random_state=42), Ridge(alpha=2))
+    model = TransformedTargetRegressor(regressor=regression, func=np.log1p, inverse_func=np.expm1)
+else:
+    model = RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1)
 model.fit(X_train, y_train)
 
 predictions = model.predict(X_test)
@@ -373,8 +385,9 @@ r2 = r2_score(y_test, predictions)
 
 # Persistence baseline: "AQI in N hours will equal AQI now".
 # A forecast is only useful if it beats this.
-baseline_mae = mean_absolute_error(y_test, X_test["aqi_now"])
-baseline_r2 = r2_score(y_test, X_test["aqi_now"])
+current_aqi = particulate_aqi(readings.loc[X_test.index])
+baseline_mae = mean_absolute_error(y_test, current_aqi)
+baseline_r2 = r2_score(y_test, current_aqi)
 
 print(f"\nForecast horizon      : {FORECAST_HORIZON} hour(s) ahead")
 print(f"Target Variable Used  : {target_col}")
@@ -384,7 +397,7 @@ print(f"Baseline MAE / R2     : {baseline_mae:.2f} / {baseline_r2:.3f}  (AQI sta
 print(f"MAE improvement       : {100 * (1 - mae / baseline_mae):.1f}% better than baseline")
 
 if use_weather:
-    pollutants_only = RandomForestRegressor(**model.get_params())
+    pollutants_only = clone(model)
     pollutants_only.fit(X_train.drop(columns=WEATHER), y_train)
     reference = pollutants_only.predict(X_test.drop(columns=WEATHER))
     print(f"Pollutant-only model on identical test hours, MAE / R2: {mean_absolute_error(y_test, reference):.2f} / {r2_score(y_test, reference):.3f}")
@@ -405,13 +418,15 @@ if FORECAST_HORIZON != 1:
     raise SystemExit(0)
 
 # --- Feature importance plot ---
-importances = model.feature_importances_
-importance_df = pd.DataFrame({"Feature": X.columns, "Importance": importances})
-importance_df = importance_df.sort_values(by="Importance", ascending=True).tail(15)
+sample = X_test.sample(n=min(1000, len(X_test)), random_state=42)
+importances = permutation_importance(model, sample, y_test.loc[sample.index],
+                                     scoring="neg_mean_absolute_error", n_repeats=3, random_state=42)
+importance_df = pd.DataFrame({"Feature": X.columns, "Importance": importances.importances_mean})
+importance_df = importance_df.nlargest(15, "Importance").sort_values("Importance")
 
 plt.figure(figsize=(10, 8))
 plt.barh(importance_df["Feature"], importance_df["Importance"], color="steelblue")
-plt.xlabel("Importance Score")
+plt.xlabel("Increase in MAE after shuffling (AQI points)")
 plt.ylabel("Features")
 plt.title(f"Top 15 Feature Importances ({FORECAST_HORIZON}h-ahead forecast)")
 plt.tight_layout()
@@ -454,7 +469,7 @@ plt.ylim(min_val, max_val)
 # Labels and title
 plt.xlabel(f"Actual AQI ({FORECAST_HORIZON}h later)")
 plt.ylabel(f"Forecast AQI ({FORECAST_HORIZON}h ahead)")
-plt.title(f"Actual vs Forecast AQI, {FORECAST_HORIZON}h ahead (Random Forest)")
+plt.title(f"Actual vs Forecast AQI, {FORECAST_HORIZON}h ahead (gradient boosting)")
 
 # Display evaluation metrics
 plt.text(
@@ -486,11 +501,6 @@ with open("data.js", encoding="utf-8") as f:
     dashboard = json.loads(re.search(r"\{.*\}", f.read(), re.S).group(0))
 
 y_test_list = y_test.reset_index(drop=True)
-top_features = (
-    pd.DataFrame({"feature": X.columns, "importance": model.feature_importances_})
-    .sort_values("importance", ascending=False)
-    .head(15)
-)
 dashboard.update({
     "target": target_col,
     "horizon_hours": FORECAST_HORIZON,
@@ -500,6 +510,7 @@ dashboard.update({
     "baseline_r2": round(baseline_r2, 3),
     "n_train": len(X_train),
     "n_test": len(X_test),
+    "model_input_count": X.shape[1],
     # every 6th test hour keeps the dashboard scatter light
     "scatter": [
         {"actual": float(a), "predicted": round(float(p), 2)}
@@ -507,7 +518,7 @@ dashboard.update({
     ],
     "feature_importance": [
         {"feature": f, "importance": round(float(i), 4)}
-        for f, i in zip(top_features["feature"], top_features["importance"])
+        for f, i in importance_df.iloc[::-1].itertuples(index=False, name=None)
     ],
 })
 

@@ -207,7 +207,7 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
   <div class="wrap">
     <div class="eyebrow"><span class="dot"></span> Delhi, Nov 2020 – Jan 2023 · hourly sensor data</div>
    <h1>We built a model to forecast <span class="accent">Delhi's Air Quality</span> an hour before it happens.</h1>
-    <p class="hero-sub">A Random Forest uses hourly pollution readings to forecast Delhi’s PM-based Air Quality Index <span id="heroHorizon">one hour</span> ahead — off by an average of <span id="heroMAE">22</span> points, with <span id="heroGain">65%</span> lower mean absolute error than carrying the latest raw AQI forward.</p>
+    <p class="hero-sub">A gradient boosting model uses hourly pollution readings to forecast Delhi’s PM-based Air Quality Index <span id="heroHorizon">one hour</span> ahead — off by an average of <span id="heroMAE">19</span> points, with <span id="heroGain">71%</span> lower mean absolute error than carrying the latest raw AQI forward.</p>
 
     <div class="spectrum-bar" id="heroSpectrum"></div>
     <div class="spectrum-labels">
@@ -218,7 +218,7 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
       <div class="hero-stat"><div class="num" id="statR2">–</div><div class="lbl">R² on unseen future hours</div></div>
       <div class="hero-stat"><div class="num" id="statMAE">–</div><div class="lbl">Forecast error (AQI pts)</div></div>
       <div class="hero-stat"><div class="num" id="statRows">–</div><div class="lbl">Hourly readings used</div></div>
-      <div class="hero-stat"><div class="num" id="statFeat">–</div><div class="lbl">Engineered features</div></div>
+      <div class="hero-stat"><div class="num" id="statFeat">–</div><div class="lbl">Model inputs</div></div>
     </div>
   </div>
 </header>
@@ -264,7 +264,7 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
         <div class="pnum">05</div>
         <div>
           <h3>Compute AQI and train</h3>
-          <p>Derive the hourly AQI target from cleaned PM2.5 and PM10 sub-indices, then train a Random Forest to forecast the AQI one hour ahead from everything known at the current hour — tested on a chronological split, only on hours the model never trained on.</p>
+          <p>Derive the hourly AQI target from cleaned PM2.5 and PM10 sub-indices, then train a gradient boosting model to forecast the AQI one hour ahead from everything known at the current hour — tested on a chronological split, only on hours the model never trained on.</p>
         </div>
       </div>
     </div>
@@ -343,7 +343,7 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
         </div>
       </div>
       <div class="panel">
-        <div class="chart-title">What the model leans on most</div>
+        <div class="chart-title">Increase in MAE when a feature is shuffled</div>
         <div class="chart-wrap"><svg id="importanceChart" viewBox="0 0 460 480" width="100%"></svg></div>
       </div>
     </div>
@@ -359,9 +359,9 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
 
 <footer>
   <div class="wrap">
-    <p>This project estimates hourly AQI from the PM2.5 and PM10 sub-indices. The model is a Random Forest that forecasts the AQI one hour ahead from the current hour's readings, lagged pollutant history, rolling averages, and cyclical time features, split chronologically so the test set is genuinely unseen future data.</p>
+    <p>This project estimates hourly AQI from the PM2.5 and PM10 sub-indices. Gradient boosting forecasts the AQI one hour ahead from the current hour's readings, lagged pollutant history, rolling averages, and time features. The model also tracks how fast PM2.5 and PM10 are rising or falling.</p>
     <div class="foot-links">
-      <span>delhi_aqi.csv → cleaning → feature engineering → random forest</span>
+      <span>delhi_aqi.csv → cleaning → feature engineering → gradient boosting</span>
     </div>
     <div class="credits">Made by Nishita Kumari, Shaurya Srivastava, Gauri Bansal, Sarvendra V. Balraj Singh &amp; Atharva Singh — built to make Delhi's air a little easier to read.</div>
   </div>
@@ -395,7 +395,7 @@ function fmt(n){ return n.toLocaleString('en-US'); }
 document.getElementById('statR2').textContent = DATA.r2.toFixed(2);
 document.getElementById('statMAE').textContent = '±' + DATA.mae.toFixed(1);
 document.getElementById('statRows').textContent = fmt(DATA.n_train + DATA.n_test);
-document.getElementById('statFeat').textContent = DATA.features_engineered;
+document.getElementById('statFeat').textContent = DATA.model_input_count;
 
 document.getElementById('c1').textContent = fmt(DATA.rows_before);
 document.getElementById('c2').textContent = fmt(DATA.rows_after_gap_fill);
@@ -628,7 +628,7 @@ function bucketFor(v){
     const w = (d.importance/maxV)*(W-padL-padR);
     svg.appendChild(Object.assign(el('text',{x:padL-8,y:y+bh/2+4,'text-anchor':'end',class:'axis-label'}),{textContent:d.feature}));
     const rect = el('rect',{x:padL,y:y+bh*0.22,width:Math.max(w,2),height:bh*0.56,fill:'var(--poor)',rx:2,opacity:0.9});
-    rect.addEventListener('mousemove', e=>showTip(e, `${d.feature}: ${(d.importance*100).toFixed(1)}%`));
+    rect.addEventListener('mousemove', e=>showTip(e, `${d.feature}: ${d.importance.toFixed(1)} AQI points`));
     rect.addEventListener('mouseleave', hideTip);
     svg.appendChild(rect);
   });

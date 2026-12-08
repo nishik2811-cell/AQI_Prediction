@@ -5,11 +5,24 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from forecast import POLLUTANTS, WEATHER, issued_weather, predict, read_weather_history
+from forecast import POLLUTANTS, WEATHER, forecast_inputs, issued_weather, predict, read_weather_history
 from weather_forecast import forecast_weather
 
 
 class ForecastTest(unittest.TestCase):
+    def test_training_features_match_25_hour_live_window(self):
+        history = pd.read_csv("delhi_aqi.csv", nrows=80, parse_dates=["date"]).set_index("date")
+        window = history.iloc[15:40]
+        origin = window.index[-1]
+        for horizon in (1, 24):
+            past = forecast_inputs(window, horizon)
+            full = forecast_inputs(history, horizon)
+            pd.testing.assert_series_equal(past.loc[origin], full.loc[origin])
+        pm = window.pm2_5
+        self.assertAlmostEqual(forecast_inputs(window, 1).at[origin, "pm2_5_acceleration"],
+                               pm.iloc[-1] - 2 * pm.iloc[-2] + pm.iloc[-3])
+        self.assertAlmostEqual(past.at[origin, "log_mean24_pm2_5"], np.log1p(pm.tail(24).mean()))
+
     def test_issued_forecast_cutoff(self):
         origin = pd.Timestamp("2023-01-24 08:00")
         rows = []

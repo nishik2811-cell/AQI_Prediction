@@ -1,6 +1,6 @@
 # Delhi AQI Prediction
 
-A Random Forest pipeline that **forecasts Delhi's Air Quality Index (AQI) one hour ahead** from two years of hourly pollutant readings (CO, NO, NO₂, SO₂, O₃, PM2.5, PM10, NH₃), paired with a static, data-driven dashboard that walks through the cleaning, feature engineering, and model results.
+This project **forecasts Delhi’s particulate-based Air Quality Index one hour and 24 hours ahead**. A gradient boosting model uses recent pollutant trends for the next hour. A kernel ridge model uses the day’s pollutant levels and a weather forecast for the next day. The dashboard shows the one-hour results.
 
 ![Dashboard overview](images/dashboard_hero.png)
 
@@ -42,25 +42,34 @@ The pipeline also uses a **chronological train/test split** (`shuffle=False`) ra
 7. **Feature engineering** — calendar features (hour, month, day of week, season, weekend flag), cyclical sin/cos encodings, and lag (1h, 24h) + rolling (3h, 24h) pollutant features.
 8. **AQI target** — the project uses the larger PM2.5/PM10 sub-index from the cleaned readings as an hourly AQI proxy.
 9. **Forecast inputs** — training and inference construct features from 25 consecutive raw hourly readings. Incomplete windows and targets without a PM observation are excluded. The raw CSV has no timezone metadata. This project interprets its timestamps as UTC for weather alignment.
-10. **Training and evaluation** — a 100-tree Random Forest trains on the earlier 80% of eligible hours. Training labels must predate the first test forecast. The saved model is the same fitted model used for evaluation.
+10. **Training and evaluation** — each model trains on the earlier 80% of eligible hours. The one-hour model uses the change and acceleration in PM2.5 and PM10 over the three most recent readings. The 24-hour model combines log pollutant concentrations, trailing averages, daily and annual cycles, and optional weather using an approximate radial-basis kernel. Training labels must predate the first test forecast. The saved model is the same fitted model used for evaluation.
 11. **Dashboard update** — the one-hour run refreshes the model results in `data.js` and produces the two model charts.
 
 ## Results
 
-The **one-hour model** scored **22.35 AQI points MAE** and **0.968 R²** on 3,721 held-out hours. It trained on 14,879 hours. Carrying forward the AQI calculated from the latest raw PM reading gave 64.55 MAE. Both predictions are scored against the cleaned PM-based target, so the difference also reflects the effect of sensor anomalies on that baseline.
+Both saved models reduced mean absolute error (MAE) on the same held-out hours as the previous Random Forests. MAE is the average forecast miss in AQI points.
+
+| Forecast | Test hours | Previous MAE | New MAE | Error reduction | Previous → new R² |
+|---|---:|---:|---:|---:|---:|
+| One hour | 3,721 | 22.35 | **18.80** | 15.9% | 0.968 → 0.976 |
+| 24 hours, replayed weather forecast | 3,516 | 115.19 | **110.94** | 3.7% | 0.462 → 0.499 |
+
+Model selection used three expanding chronological validation splits within the first 80% of each dataset. Each split trained through 43%, 55% or 67% of eligible hours and validated through 55%, 67% or 80%, respectively. Training targets were required to precede each validation period. The final comparison covers August 2022 through January 2023. One-hour MAE improved in each calendar month in that period. The 24-hour model improved in five of the six months and missed by 1.39 points more on average in November.
+
+Carrying forward the AQI from the latest raw PM reading gave 64.55 MAE at one hour and 150.41 at 24 hours on the respective test hours. The reference target comes from cleaned PM readings, so sensor anomalies affect this comparison.
 
 ### Day-ahead weather experiment
 
-Each row compares two Random Forests on identical hours within that experiment. Lower mean absolute error (MAE) is better.
+Each row compares two day-ahead kernel ridge models on identical hours within that experiment. Lower mean absolute error (MAE) is better.
 
 | Weather available to the AQI model | Test hours | Pollutants only, MAE / R² | With weather, MAE / R² |
 |---|---:|---:|---:|
-| Day-ahead weather estimated from past observations | 3,516 | 117.29 / 0.438 | **115.19 / 0.462** |
-| Weather that actually occurred at the target hour | 3,688 | 115.92 / 0.478 | **101.36 / 0.598** |
+| Day-ahead weather estimated from past observations | 3,516 | 111.07 / 0.498 | **110.94 / 0.499** |
+| Weather that actually occurred at the target hour | 3,688 | 108.88 / 0.533 | **95.09 / 0.630** |
 
 The first experiment replays a local weather forecast. Every month, a ridge regression learns to predict tomorrow’s temperature, humidity, wind and rain using earlier weather outcomes, recent conditions and calendar features. Its first month of training history accounts for the different test windows. This replay assumes contemporaneous observations with the same quality as the retrospective weather archive. Accuracy with a live provider’s issued forecasts remains unmeasured.
 
-The second experiment measures sensitivity to perfect target-hour weather. Replacing that input at prediction time with the weather at the forecast origin raised MAE to 118.62.
+The second experiment measures sensitivity to perfect target-hour weather. Replacing that input at prediction time with the weather at the forecast origin raised MAE to 114.23.
 
 ### Model charts
 

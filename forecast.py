@@ -98,11 +98,41 @@ def engineer_features(df):
     return df
 
 
-def model_inputs(engineered):
-    frame = engineered.set_index("date").drop(columns=["pm2_5_raw", "pm10_raw"])
+def particulate_aqi(frame):
     pm25 = frame["pm2_5"].map(get_pm25_subindex)
     pm10 = frame["pm10"].map(get_pm10_subindex)
-    frame["aqi_now"] = np.maximum(pm25, pm10).round()
+    return np.maximum(pm25, pm10).round()
+
+
+def model_inputs(engineered):
+    frame = engineered.set_index("date").drop(columns=["pm2_5_raw", "pm10_raw"])
+    frame["aqi_now"] = particulate_aqi(frame)
+    return frame
+
+
+def forecast_inputs(readings, horizon, feature_names=None):
+    # Older saved day-ahead forests use the same columns as the original hourly model.
+    if horizon == 24 and (feature_names is None or "log_pm2_5" in feature_names):
+        frame = np.log1p(readings[POLLUTANTS]).add_prefix("log_")
+        daily = readings[POLLUTANTS].rolling(24).mean()
+        frame = frame.join(np.log1p(daily).add_prefix("log_mean24_"))
+        for col in ("pm2_5", "pm10"):
+            frame[f"log_mean6_{col}"] = np.log1p(readings[col].rolling(6).mean())
+        for name, position, period in (("hour", readings.index.hour, 24),
+                                       ("year", readings.index.dayofyear, 365.25)):
+            angle = 2 * np.pi * position / period
+            for harmonic in (1, 2):
+                frame[f"{name}_sin{harmonic}"] = np.sin(harmonic * angle)
+                frame[f"{name}_cos{harmonic}"] = np.cos(harmonic * angle)
+        return frame.iloc[24:]
+
+    frame = model_inputs(engineer_features(readings.reset_index()))
+    if horizon == 1:
+        for col in ("pm2_5", "pm10"):
+            delta = readings[col].diff()
+            frame[f"{col}_delta"] = delta
+            frame[f"{col}_acceleration"] = delta.diff()
+            frame[f"{col}_projected"] = readings[col] + delta
     return frame
 
 
@@ -170,7 +200,7 @@ def predict(model_path, readings_path, weather_path=None):
     history[POLLUTANTS] = history[POLLUTANTS].apply(pd.to_numeric)
     if not np.isfinite(history[POLLUTANTS]).all().all() or (history[POLLUTANTS] < 0).any().any():
         raise ValueError("all recent pollutant readings must be finite and nonnegative")
-    inputs = model_inputs(engineer_features(history))
+    inputs = forecast_inputs(history.set_index("date"), horizon, model.feature_names_in_)
     if WEATHER[0] in model.feature_names_in_:
         if weather_path is None:
             raise ValueError("this model requires --weather-forecasts for the target hour")
