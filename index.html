@@ -207,7 +207,7 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
   <div class="wrap">
     <div class="eyebrow"><span class="dot"></span> Delhi, Nov 2020 – Jan 2023 · hourly sensor data</div>
    <h1>We built a model to forecast <span class="accent">Delhi's Air Quality</span> an hour before it happens.</h1>
-    <p class="hero-sub">Two years of hourly pollution readings, cleaned of sensor glitches and blind spots, turned into a Random Forest that forecasts the Air Quality Index <span id="heroHorizon">one hour</span> ahead — off by an average of <span id="heroMAE">21</span> points on a 0–500 scale, and <span id="heroGain">41%</span> more accurate than assuming the air stays the same.</p>
+    <p class="hero-sub">A Random Forest uses hourly pollution readings to forecast Delhi’s PM-based Air Quality Index <span id="heroHorizon">one hour</span> ahead — off by an average of <span id="heroMAE">22</span> points, with <span id="heroGain">65%</span> lower mean absolute error than carrying the latest raw AQI forward.</p>
 
     <div class="spectrum-bar" id="heroSpectrum"></div>
     <div class="spectrum-labels">
@@ -264,7 +264,7 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
         <div class="pnum">05</div>
         <div>
           <h3>Compute AQI and train</h3>
-          <p>Derive the official AQI from PM2.5 and PM10 sub-indices, then train a Random Forest to forecast the AQI one hour ahead from everything known at the current hour — tested on a chronological split, only on hours the model never trained on.</p>
+          <p>Derive the hourly AQI target from cleaned PM2.5 and PM10 sub-indices, then train a Random Forest to forecast the AQI one hour ahead from everything known at the current hour — tested on a chronological split, only on hours the model never trained on.</p>
         </div>
       </div>
     </div>
@@ -359,7 +359,7 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
 
 <footer>
   <div class="wrap">
-    <p>AQI is derived from PM2.5 and PM10 sub-indices on the Indian CPCB scale (0–500). The model is a Random Forest that forecasts the AQI one hour ahead from the current hour's readings, lagged pollutant history, rolling averages, and cyclical time features, split chronologically so the test set is genuinely unseen future data.</p>
+    <p>This project estimates hourly AQI from the PM2.5 and PM10 sub-indices. The model is a Random Forest that forecasts the AQI one hour ahead from the current hour's readings, lagged pollutant history, rolling averages, and cyclical time features, split chronologically so the test set is genuinely unseen future data.</p>
     <div class="foot-links">
       <span>delhi_aqi.csv → cleaning → feature engineering → random forest</span>
     </div>
@@ -394,7 +394,7 @@ function fmt(n){ return n.toLocaleString('en-US'); }
 // ---- hero + metric numbers ----
 document.getElementById('statR2').textContent = DATA.r2.toFixed(2);
 document.getElementById('statMAE').textContent = '±' + DATA.mae.toFixed(1);
-document.getElementById('statRows').textContent = fmt(DATA.rows_after_gap_fill);
+document.getElementById('statRows').textContent = fmt(DATA.n_train + DATA.n_test);
 document.getElementById('statFeat').textContent = DATA.features_engineered;
 
 document.getElementById('c1').textContent = fmt(DATA.rows_before);

@@ -1,0 +1,5 @@
+__pycache__/
+aqi-*h*.joblib
+!aqi-1h.joblib
+!aqi-24h-weather.joblib
+weather_forecasts.csv

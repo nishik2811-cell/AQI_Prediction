@@ -5,8 +5,10 @@ Delhi AQI pipeline
 3. AQI target construction + Random Forest model
 """
 
+import argparse
 import json
 import re
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -14,6 +16,9 @@ import matplotlib.pyplot as plt
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import mean_absolute_error, r2_score
 from sklearn.model_selection import train_test_split
+
+from forecast import (POLLUTANTS, WEATHER, engineer_features, issued_weather,
+                      model_inputs, read_weather_history, save_model)
 
 # ============================================================
 # CONSTANTS
@@ -23,7 +28,18 @@ IQR_MULTIPLIER = 2.5
 NIGHT_O3_THRESHOLD = 40
 NIGHT_START_HOUR = 20
 NIGHT_END_HOUR = 6
-FORECAST_HORIZON = 1  # hours ahead to forecast AQI (e.g. 1, 6, 24)
+parser = argparse.ArgumentParser(description="Train a Delhi AQI forecast model.")
+parser.add_argument("--horizon", type=int, default=1, metavar="HOURS")
+weather_args = parser.add_mutually_exclusive_group()
+weather_args.add_argument("--weather-history", type=Path, help="Hourly reanalysis for a perfect-weather experiment")
+weather_args.add_argument("--weather-forecasts", type=Path, help="Archived forecasts with issued_at and valid_at")
+args = parser.parse_args()
+FORECAST_HORIZON = args.horizon
+if FORECAST_HORIZON < 1:
+    parser.error("--horizon must be a positive number of hours")
+use_weather = bool(args.weather_history or args.weather_forecasts)
+if use_weather and FORECAST_HORIZON != 24:
+    parser.error("weather inputs are supported for --horizon 24")
 
 
 # ============================================================
@@ -54,51 +70,6 @@ def fix_sensor_freeze(df, col, min_run=5):
 
     print(f"  {col}: {n_replaced} frozen values replaced via interpolation")
     return df
-
-
-def get_season(month):
-    if month in [12, 1, 2]:
-        return 1
-    elif month in [3, 4, 5]:
-        return 2
-    elif month in [6, 7, 8]:
-        return 3
-    else:
-        return 4
-
-
-def get_pm25_subindex(x):
-    if pd.isna(x):
-        return 0
-    elif x <= 30:
-        return x * 50 / 30
-    elif x <= 60:
-        return 50 + (x - 30) * 50 / 30
-    elif x <= 90:
-        return 100 + (x - 60) * 100 / 30
-    elif x <= 120:
-        return 200 + (x - 90) * 100 / 30
-    elif x <= 250:
-        return 300 + (x - 120) * 100 / 130
-    else:
-        return 400 + (x - 250) * 100 / 130
-
-
-def get_pm10_subindex(x):
-    if pd.isna(x):
-        return 0
-    elif x <= 50:
-        return x
-    elif x <= 100:
-        return 50 + (x - 50) * 50 / 50
-    elif x <= 250:
-        return 100 + (x - 100) * 100 / 150
-    elif x <= 350:
-        return 200 + (x - 250) * 100 / 100
-    elif x <= 430:
-        return 300 + (x - 350) * 100 / 80
-    else:
-        return 400 + (x - 430) * 100 / 80
 
 
 # ============================================================
@@ -330,48 +301,7 @@ print("Saved → delhi_aqi_final.csv")
 # ============================================================
 # STEP 9 — FEATURE ENGINEERING
 # ============================================================
-df["date"] = pd.to_datetime(df["date"])
-
-df["hour"] = df["date"].dt.hour
-df["month"] = df["date"].dt.month
-df["day"] = df["date"].dt.day
-df["day_of_week"] = df["date"].dt.dayofweek
-df["week_of_year"] = df["date"].dt.isocalendar().week.astype(int)
-df["quarter"] = df["date"].dt.quarter
-df["is_weekend"] = (df["day_of_week"] >= 5).astype(int)
-df["season"] = df["month"].apply(get_season)
-
-# --- Cyclical encodings ---
-df["hour_sin"] = np.sin(2 * np.pi * df["hour"] / 24)
-df["hour_cos"] = np.cos(2 * np.pi * df["hour"] / 24)
-
-df["month_sin"] = np.sin(2 * np.pi * df["month"] / 12)
-df["month_cos"] = np.cos(2 * np.pi * df["month"] / 12)
-
-df["season_sin"] = np.sin(2 * np.pi * df["season"] / 4)
-df["season_cos"] = np.cos(2 * np.pi * df["season"] / 4)
-
-df["weekday_sin"] = np.sin(2 * np.pi * df["day_of_week"] / 7)
-df["weekday_cos"] = np.cos(2 * np.pi * df["day_of_week"] / 7)
-
-# --- Lag + rolling features ---
-pollutant_columns = ["pm2_5", "pm10", "no", "no2", "nh3", "co", "so2", "o3"]
-pollutant_columns = [col for col in pollutant_columns if col in df.columns]
-
-for col in pollutant_columns:
-    df[f"{col}_lag1"] = df[col].shift(1)
-    df[f"{col}_lag24"] = df[col].shift(24)
-
-for col in ["pm2_5", "pm10", "co"]:
-    if col in df.columns:
-        df[f"{col}_rolling3"] = df[col].shift(1).rolling(window=3, min_periods=1).mean()
-        df[f"{col}_rolling24"] = df[col].shift(1).rolling(window=24, min_periods=1).mean()
-
-
-df = df.iloc[24:].reset_index(drop=True)
-
-df["pm2_5_raw"] = df["pm2_5"]
-df["pm10_raw"] = df["pm10"]
+df = engineer_features(df)
 
 print("\nFeature Engineering Completed Successfully")
 print("Shape after Feature Engineering:", df.shape)
@@ -394,41 +324,42 @@ print("\nSaved → delhi_aqi_feature_engineered.csv")
 # ============================================================
 # STEP 10 — AQI TARGET + MODEL TRAINING
 # ============================================================
-df = pd.read_csv("delhi_aqi_feature_engineered.csv")
-
-if "date" in df.columns:
-    df = df.drop("date", axis=1)
-
-# AQI computed from the RAW (unscaled) pm2_5 / pm10 values.
-df["pm25_aqi"] = df["pm2_5_raw"].apply(get_pm25_subindex)
-df["pm10_aqi"] = df["pm10_raw"].apply(get_pm10_subindex)
-df["aqi"] = df[["pm25_aqi", "pm10_aqi"]].max(axis=1).round(0)
-df = df.drop(columns=["pm25_aqi", "pm10_aqi", "pm2_5_raw", "pm10_raw"])
-
-# ------------------------------------------------------------
-# FORECAST TARGET: AQI `FORECAST_HORIZON` hours AHEAD
-# ------------------------------------------------------------
-# Each row describes "now" (hour t): every pollutant reading at t, the
-# AQI at t, and lag/rolling features built only from earlier hours.
-# The target is the AQI at hour t + FORECAST_HORIZON, which is not yet
-# known at time t. That makes this a genuine forecast, not an estimate
-# of the current hour's AQI.
-df = df.rename(columns={"aqi": "aqi_now"})
 target_col = f"aqi_t_plus_{FORECAST_HORIZON}h"
-df[target_col] = df["aqi_now"].shift(-FORECAST_HORIZON)
-df = df.dropna(subset=[target_col]).reset_index(drop=True)
+lead = pd.Timedelta(hours=FORECAST_HORIZON)
+cleaned_aqi = model_inputs(df)["aqi_now"]
 
-X = df.drop(columns=[target_col])
-y = df[target_col]
+# Offline interpolation can use future readings. Forecasts use raw sensor
+# windows, and evaluation requires a PM observation at the target hour.
+readings = pd.read_csv("delhi_aqi.csv", parse_dates=["date"]).set_index("date")
+readings = readings[POLLUTANTS].sort_index().asfreq("h")
+observed_pm = readings[["pm2_5", "pm10"]].notna().all(axis=1)
+complete = readings.notna().all(axis=1).rolling(25).sum().eq(25)
+X = model_inputs(engineer_features(readings.reset_index())).loc[complete]
+targets = cleaned_aqi.where(observed_pm).reindex(X.index + lead)
+y = pd.Series(targets.to_numpy(), index=X.index, name=target_col)
+X, y = X.loc[y.notna()], y.dropna()
+if args.weather_history:
+    history = read_weather_history(args.weather_history)
+    weather = history.reindex(X.index + lead)
+    weather.index = X.index
+    if weather.isna().any().any() or not X.index.isin(history.index).all():
+        parser.error("weather history must cover all forecast origins and target hours")
+    print("Perfect-weather experiment: target-hour reanalysis is supplied to the model.")
+    X = X.join(weather)
+elif args.weather_forecasts:
+    weather = issued_weather(args.weather_forecasts, X.index, FORECAST_HORIZON)
+    available = weather.notna().all(axis=1)
+    print(f"Archived weather forecasts cover {available.sum()} / {len(X)} origins")
+    X, y = X.join(weather).loc[available], y.loc[available]
 
-# Chronological split (no shuffling) — the test set is a genuine block of
-# "future" rows the model has never seen, which matters because lag/rolling
-# features make neighboring rows look very similar.
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y, test_size=0.2, shuffle=False
-)
-X_train = X_train.copy()
-X_test = X_test.copy()
+if len(X) < 2:
+    parser.error("too few hours with matching inputs and labels")
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, shuffle=False)
+# All retained training targets must precede the first test forecast.
+before_test = X_train.index + lead < X_test.index[0]
+X_train, y_train = X_train.loc[before_test], y_train.loc[before_test]
+if X_train.empty:
+    parser.error("too few training hours before the test period")
 
 # No feature scaling: RandomForestRegressor splits on relative order, not
 # magnitude, so StandardScaler here would have zero effect on predictions
@@ -451,6 +382,27 @@ print(f"Train / test rows     : {len(X_train)} / {len(X_test)}")
 print(f"Model    MAE / R2     : {mae:.2f} / {r2:.3f}")
 print(f"Baseline MAE / R2     : {baseline_mae:.2f} / {baseline_r2:.3f}  (AQI stays the same)")
 print(f"MAE improvement       : {100 * (1 - mae / baseline_mae):.1f}% better than baseline")
+
+if use_weather:
+    pollutants_only = RandomForestRegressor(**model.get_params())
+    pollutants_only.fit(X_train.drop(columns=WEATHER), y_train)
+    reference = pollutants_only.predict(X_test.drop(columns=WEATHER))
+    print(f"Pollutant-only model on identical test hours, MAE / R2: {mean_absolute_error(y_test, reference):.2f} / {r2_score(y_test, reference):.3f}")
+    if args.weather_history:
+        print("Weather-model metrics above assume perfect knowledge of target-hour weather.")
+        persistence = X_test.copy()
+        persistence[WEATHER] = history.loc[X_test.index, WEATHER]
+        estimate = model.predict(persistence)
+        print(f"Persisting origin weather for 24h, MAE / R2: {mean_absolute_error(y_test, estimate):.2f} / {r2_score(y_test, estimate):.3f}")
+
+suffix = "-perfect-weather" if args.weather_history else "-weather" if use_weather else ""
+model_path = Path(f"aqi-{FORECAST_HORIZON}h{suffix}.joblib")
+save_model(model_path, model, FORECAST_HORIZON)
+print(f"Saved forecast model → {model_path}")
+
+# The published dashboard and its chart captions describe the one-hour run.
+if FORECAST_HORIZON != 1:
+    raise SystemExit(0)
 
 # --- Feature importance plot ---
 importances = model.feature_importances_

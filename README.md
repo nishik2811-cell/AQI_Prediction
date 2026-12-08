@@ -10,12 +10,16 @@ A Random Forest pipeline that **forecasts Delhi's Air Quality Index (AQI) one ho
 | File | Purpose |
 |---|---|
 | `main_changes.py` | **The pipeline to run.** See [Bugs fixed along the way](#bugs-fixed-along-the-way) below. |
+| `forecast.py` | Builds the same model inputs at training and prediction time and runs a saved model. |
+| `weather_forecast.py` | Replays day-ahead weather forecasts using only earlier hourly weather. |
+| `delhi_weather_hourly.csv` | NASA POWER hourly Delhi weather in UTC. |
+| `aqi-1h.joblib`, `aqi-24h-weather.joblib` | Trained one-hour and weather-assisted day-ahead models. |
 | `delhi_aqi.csv` | Raw hourly pollutant readings. |
 | `delhi_aqi_final.csv` | Output after anomaly fixing / cleaning. |
-| `delhi_aqi_feature_engineered.csv` | Output after feature engineering, ready for model training. |
+| `delhi_aqi_feature_engineered.csv` | Output after feature engineering on the cleaned history. |
 | `index.html` | Static dashboard presenting the pipeline stages, data patterns, and model performance. |
 | `images/` | Model charts and dashboard screenshots used in this README. |
-| `data.js` | Precomputed stats (row counts, MAE, R², hourly/monthly AQI patterns, feature importances) consumed by `index.html`. The model results in it are rewritten every time `main_changes.py` runs. |
+| `data.js` | Precomputed stats (row counts, MAE, R², hourly/monthly AQI patterns, feature importances) consumed by `index.html`. The model results in it are rewritten by the one-hour training run. |
 
 ## Bugs fixed along the way
 
@@ -36,41 +40,27 @@ The pipeline also uses a **chronological train/test split** (`shuffle=False`) ra
 5. **Nighttime O₃ correction** — ozone should fall after dark (it forms from sunlight); implausibly high overnight O₃ readings are interpolated and hard-capped.
 6. **Plateau smoothing** — smooths interior points of flat runs sitting at the outlier ceiling.
 7. **Feature engineering** — calendar features (hour, month, day of week, season, weekend flag), cyclical sin/cos encodings, and lag (1h, 24h) + rolling (3h, 24h) pollutant features.
-8. **AQI construction** — computed from raw PM2.5/PM10 sub-index formulas (CPCB methodology), taking the max of the two sub-indices.
-9. **Forecast target** — the model predicts the AQI `FORECAST_HORIZON` hours later (default: 1 hour). Inputs are only what is known at the current hour: every pollutant reading, the current AQI, and lag/rolling history.
-10. **Model training** — `RandomForestRegressor` (100 trees) on a chronological 80/20 split, evaluated with MAE and R² and compared with a "no change" baseline (AQI in an hour = AQI now).
-11. **Dashboard update** — writes the model results into `data.js` for `index.html`.
-
-Running the script also produces `feature_importance.png` (top 15 features) and `actual_vs_predicted.png` (scatter of predicted vs. actual AQI on the held-out set).
+8. **AQI target** — the project uses the larger PM2.5/PM10 sub-index from the cleaned readings as an hourly AQI proxy.
+9. **Forecast inputs** — training and inference construct features from 25 consecutive raw hourly readings. Incomplete windows and targets without a PM observation are excluded. The raw CSV has no timezone metadata. This project interprets its timestamps as UTC for weather alignment.
+10. **Training and evaluation** — a 100-tree Random Forest trains on the earlier 80% of eligible hours. Training labels must predate the first test forecast. The saved model is the same fitted model used for evaluation.
+11. **Dashboard update** — the one-hour run refreshes the model results in `data.js` and produces the two model charts.
 
 ## Results
 
-The model forecasts the AQI **one hour ahead**, and is tested on the most recent 20% of hours, which it never saw during training.
+The **one-hour model** scored **22.35 AQI points MAE** and **0.968 R²** on 3,721 held-out hours. It trained on 14,879 hours. Carrying forward the AQI calculated from the latest raw PM reading gave 64.55 MAE. Both predictions are scored against the cleaned PM-based target, so the difference also reflects the effect of sensor anomalies on that baseline.
 
-| Metric | Value |
-|---|---|
-| R² (held-out future hours) | 0.972 |
-| MAE | 20.63 AQI points |
-| "No change" baseline MAE | 34.79 AQI points |
-| Improvement over baseline | 41% smaller error |
-| Rows used | 18,968 (after gap-filling) |
-| Train / test split | 15,154 / 3,789 hours |
+### Day-ahead weather experiment
 
-The "no change" baseline simply assumes the AQI an hour from now equals the AQI now. Beating it is the real test of a short-term forecast: the R² looks high for both, because Delhi's AQI changes gradually from hour to hour.
+Each row compares two Random Forests on identical hours within that experiment. Lower mean absolute error (MAE) is better.
 
-The most important input is `aqi_now` (the current AQI), followed by the current PM2.5 and PM10 readings and the time of day (`hour_sin`). The model adds most of its value by learning how the AQI tends to move next, for example the daily rise and fall shown in the dashboard.
+| Weather available to the AQI model | Test hours | Pollutants only, MAE / R² | With weather, MAE / R² |
+|---|---:|---:|---:|
+| Day-ahead weather estimated from past observations | 3,516 | 117.29 / 0.438 | **115.19 / 0.462** |
+| Weather that actually occurred at the target hour | 3,688 | 115.92 / 0.478 | **101.36 / 0.598** |
 
-### Longer horizons
+The first experiment replays a local weather forecast. Every month, a ridge regression learns to predict tomorrow’s temperature, humidity, wind and rain using earlier weather outcomes, recent conditions and calendar features. Its first month of training history accounts for the different test windows. This replay assumes contemporaneous observations with the same quality as the retrospective weather archive. Accuracy with a live provider’s issued forecasts remains unmeasured.
 
-Change `FORECAST_HORIZON` at the top of `main_changes.py` to forecast further ahead:
-
-| Horizon | Model MAE / R² | "No change" MAE / R² | Improvement |
-|---|---|---|---|
-| 1 hour | 20.63 / 0.972 | 34.79 / 0.913 | 41% |
-| 6 hours | 85.45 / 0.685 | 127.19 / 0.235 | 33% |
-| 24 hours | 116.94 / 0.447 | 121.06 / 0.287 | 3% |
-
-Accuracy drops quickly beyond a few hours. Next-day forecasts would need weather inputs (wind, temperature, humidity, rain), which this dataset does not include.
+The second experiment measures sensitivity to perfect target-hour weather. Replacing that input at prediction time with the weather at the forecast origin raised MAE to 118.62.
 
 ### Model charts
 
@@ -101,14 +91,33 @@ Open `index.html` to explore these interactively.
 ## Running it locally
 
 ```bash
-pip install pandas numpy scikit-learn matplotlib
-python main_changes.py
+python -m pip install pandas numpy scikit-learn==1.9.0 matplotlib joblib
+python forecast.py aqi-1h.joblib delhi_aqi.csv
 ```
 
-This reads `delhi_aqi.csv`, runs the full pipeline, prints diagnostics for each cleaning step to the console, and writes `delhi_aqi_final.csv`, `delhi_aqi_feature_engineered.csv`, `feature_importance.png` and `actual_vs_predicted.png`, and updates the model results in `data.js`. Copy the two charts into `images/` to refresh the README.
+The command uses the latest 25 hours in the sample file. For a current prediction, replace it with fresh hourly readings using the same columns and units (µg/m³). The output identifies the last reading, the forecast time in UTC and the predicted AQI. Use trusted model files. The saved models were built with scikit-learn 1.9.0.
 
-To view the dashboard, just open `index.html` in a browser — it reads its numbers from `data.js`, so no server is required.
+To replay the day-ahead forecast for the dataset’s last reading:
+
+```bash
+python weather_forecast.py delhi_weather_hourly.csv > weather_forecasts.csv
+python forecast.py aqi-24h-weather.joblib delhi_aqi.csv --weather-forecasts weather_forecasts.csv
+```
+
+For live use, supply a CSV with **issued_at**, **valid_at**, **T2M** (°C), **RH2M** (%), **WS10M** (m/s) and **PRECTOTCORR** (mm/hour). Use UTC or include an explicit UTC offset. The predictor selects the latest weather forecast available by the last pollutant reading and valid exactly 24 hours later. Supply weather from your provider or run the local weather model on updated hourly history.
+
+To retrain either saved model or reproduce the perfect-weather experiment:
+
+```bash
+python main_changes.py
+python main_changes.py --horizon 24 --weather-forecasts weather_forecasts.csv
+python main_changes.py --horizon 24 --weather-history delhi_weather_hourly.csv
+```
+
+The first two commands write `aqi-1h.joblib` and `aqi-24h-weather.joblib`. The last writes a separate `aqi-24h-perfect-weather.joblib`. Omitting both weather options trains a pollutant-only model for the selected horizon. Open `index.html` to view the one-hour dashboard.
 
 ## Data
 
 Hourly pollutant data (CO, NO, NO₂, SO₂, O₃, PM2.5, PM10, NH₃) from Delhi monitoring stations, spanning November 2020 to January 2023 (~18.8K raw hourly rows before gap-filling).
+
+The weather archive contains 18,968 hourly records for Delhi (28.614° N, 77.209° E), aligned to the pollutant file from 2020-11-25 01:00 to 2023-01-24 08:00 UTC. It uses NASA POWER's MERRA-2-derived meteorology. [Download the source data](https://power.larc.nasa.gov/api/temporal/hourly/point?parameters=T2M,RH2M,WS10M,PRECTOTCORR&community=RE&longitude=77.209&latitude=28.614&start=20201125&end=20230124&time-standard=UTC&format=CSV) · [NASA POWER hourly API](https://power.larc.nasa.gov/docs/services/api/temporal/hourly/)
