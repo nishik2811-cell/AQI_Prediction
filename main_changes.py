@@ -1,434 +1,382 @@
 """
 Delhi AQI pipeline
-1. Data cleaning / anomaly fixing
-2. Feature engineering
-3. AQI target construction and horizon-specific model training
+1. Clean hourly PM2.5 / PM10 from Delhi's monitoring stations
+2. Combine the stations into one citywide series
+3. Feature engineering
+4. Official (CPCB) AQI + next-day AQI forecast model
+5. Dashboard data (data.js)
+
+Input files come from download_data.py (already included in the repo).
 """
 
-import argparse
 import json
-import re
-from pathlib import Path
 
+import joblib
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
-from sklearn.base import clone
-from sklearn.compose import TransformedTargetRegressor
-from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
 from sklearn.inspection import permutation_importance
-from sklearn.kernel_approximation import Nystroem
-from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_absolute_error, r2_score
 from sklearn.model_selection import train_test_split
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
 
-from forecast import (POLLUTANTS, WEATHER, engineer_features, forecast_inputs, issued_weather,
-                      particulate_aqi, read_weather_history, save_model)
+from aqi_utils import (
+    AQI_BANDS,
+    AQIForecaster,
+    add_aqi_now,
+    add_fire_features,
+    add_target_window_weather,
+    aqi_band,
+    get_pm10_subindex,
+    get_pm25_subindex,
+)
 
 # ============================================================
 # CONSTANTS
 # ============================================================
-MIN_FREEZE_RUN = 5
-IQR_MULTIPLIER = 2.5
-NIGHT_O3_THRESHOLD = 40
-NIGHT_START_HOUR = 20
-NIGHT_END_HOUR = 6
-parser = argparse.ArgumentParser(description="Train a Delhi AQI forecast model.")
-parser.add_argument("--horizon", type=int, default=1, metavar="HOURS")
-weather_args = parser.add_mutually_exclusive_group()
-weather_args.add_argument("--weather-history", type=Path, help="Hourly reanalysis for a perfect-weather experiment")
-weather_args.add_argument("--weather-forecasts", type=Path, help="Archived forecasts with issued_at and valid_at")
-args = parser.parse_args()
-FORECAST_HORIZON = args.horizon
-if FORECAST_HORIZON < 1:
-    parser.error("--horizon must be a positive number of hours")
-use_weather = bool(args.weather_history or args.weather_forecasts)
-if use_weather and FORECAST_HORIZON != 24:
-    parser.error("weather inputs are supported for --horizon 24")
+STATION_HOURLY_FILE = "delhi_stations_hourly.csv.gz"
+STATIONS_FILE = "delhi_stations.csv"
+WEATHER_FILE = "delhi_weather.csv"
+FIRES_FILE = "delhi_fires.csv"
+CITY_FILE = "delhi_aqi_final.csv"
+MODEL_FILE = "aqi_forecast_model.joblib"
+
+POLLUTANTS = ["pm2_5", "pm10"]
+# Hourly values above these are sensor errors, not air (µg/m³).
+MAX_PLAUSIBLE = {"pm2_5": 1000, "pm10": 1500}
+MIN_FREEZE_RUN = 6  # identical value for 6+ hours = stuck sensor
+SPIKE_FACTOR = 3  # one-hour spike: 3x both neighbours ...
+SPIKE_MIN_JUMP = 200  # ... and at least 200 µg/m³ above them
+MIN_STATIONS = 2  # citywide value needs at least this many stations
+MAX_GAP_FILL = 3  # interpolate across gaps of up to 3 hours only
+
+# Forecast the AQI this many hours ahead. CPCB's AQI is a 24-hour average,
+# so it moves slowly: 1h ahead is nearly trivial, 24h (next day) is the
+# forecast that matters.
+FORECAST_HORIZON = 24
+
+# Use the weather expected over the forecast window (ERA5 via Open-Meteo,
+# incl. boundary-layer height) and crop fires over the last 24 hours.
+USE_WEATHER_FORECAST = True
+USE_FIRES = True
+
+# Delhi's air has changed over the decade (far less crop burning since 2024),
+# so recent years count more in training: a reading's weight halves for every
+# year it is older than the newest training hour. Chosen by time-series
+# cross-validation on the training data (half-lives of 1, 2, 3 years, none).
+RECENT_HALF_LIFE_YEARS = 2
+
+IST_OFFSET = pd.Timedelta(hours=5, minutes=30)  # timestamps in the data are UTC
 
 
-# ============================================================
-# HELPER FUNCTIONS
-# ============================================================
-def fix_sensor_freeze(df, col, min_run=5):
-    """Replace runs of >= min_run identical consecutive values with NaN,
-    then interpolate over time.
-
-    FIX: the previous version used `value == shift(1)` to mark rows, which
-    undercounts every run's length by 1 (the first value in a frozen run
-    is never "same as previous") and never replaces that first value.
-    This version groups consecutive equal values directly, so a run's
-    full length is measured and every member of it (including the first)
-    gets replaced.
-    """
-    values = df[col]
-    group_id = (values != values.shift(1)).cumsum()
-    run_length = values.groupby(group_id).transform("size")
-    mask = run_length >= min_run
-
-    n_replaced = int(mask.sum())
-    df.loc[mask, col] = np.nan
-
-    df = df.set_index("date")
-    df[col] = df[col].interpolate(method="time")
-    df = df.reset_index()
-
-    print(f"  {col}: {n_replaced} frozen values replaced via interpolation")
-    return df
-
-
-# ============================================================
-# STEP 1 — LOAD + BASIC CHECKS
-# ============================================================
-df = pd.read_csv("delhi_aqi.csv")
-df["date"] = pd.to_datetime(df["date"])
-df = df.sort_values("date").reset_index(drop=True)
-numeric_cols = df.select_dtypes(include="number").columns.tolist()
-
-print("Shape before anomaly fixes:", df.shape)
-
-# --- Missing values ---
-if df.isnull().sum().sum() == 0:
-    print("\nFix-1\n\tNo missing value")
-else:
-    print("Missing value: ", df.isnull().sum().sum())
-
-# --- Duplicates ---
-date_dups = df.duplicated(subset="date").sum()
-if df.duplicated().sum() == 0 and date_dups == 0:
-    print("\nFix-2\n\tNo duplicated row")
-else:
-    print(f"duplicated row: {df.duplicated().sum()}")
-    print(f"duplicate timestamps: {date_dups}")
-
-# --- Negative values ---
-neg_found = False
-for col in numeric_cols:
-    neg = (df[col] < 0).sum()
-    if neg > 0:
-        neg_found = True
-        print(f"{col}:{neg} negative values")
-        print(df[df[col] < 0][["date", col]].head(5).to_string())
-if not neg_found:
-    print("\nFix-3\n\tNo negative values found.")
-
-
-# ============================================================
-# STEP 2 — FILL TIME GAPS
-# ============================================================
-full_range = pd.date_range(start=df["date"].min(), end=df["date"].max(), freq="1h")
-df = df.set_index("date").reindex(full_range)  # inserts NaN rows for gaps
-df.index.name = "date"
-df[numeric_cols] = df[numeric_cols].interpolate(method="time")
-df = df.reset_index()
-
-
-# ============================================================
-# STEP 3 — OUTLIER CAPPING (IQR)
-# ============================================================
-print("\nFix 4 — Outlier capping (IQR):")
-for col in numeric_cols:
-    Q1 = df[col].quantile(0.25)
-    Q3 = df[col].quantile(0.75)
-    IQR = Q3 - Q1
-    upper_fence = Q3 + 1.5 * IQR
-
-    n_outliers = (df[col] > upper_fence).sum()
-    if n_outliers > 0:
-        df[col] = df[col].clip(upper=upper_fence)
-        print(f"  {col}: {n_outliers} values capped at {upper_fence:.2f}")
-    else:
-        print(f"  {col}: no outliers above IQR fence")
-
-
-# ============================================================
-# STEP 4 — SENSOR FREEZE, PASS 1 (before capping)
-# ============================================================
-print("\nFix 5 — Sensor freeze (pass 1 — before capping):")
-for col in ["no", "o3"]:
-    df = fix_sensor_freeze(df, col, MIN_FREEZE_RUN)
-
-
-# ============================================================
-# STEP 5 — WIDER 2.5x IQR CEILING
-# ============================================================
-caps_25 = {}
-for col in numeric_cols:
-    Q1 = df[col].quantile(0.25)
-    Q3 = df[col].quantile(0.75)
-    IQR = Q3 - Q1
-    caps_25[col] = Q3 + IQR_MULTIPLIER * IQR
-
-for col, new_cap in caps_25.items():
-    old_cap_rows = (df[col] >= df[col].max() - 0.1).sum()  # rows at old ceiling
-    print(
-        f"  {col}: old cap={df[col].max():.2f} | new cap={new_cap:.2f} "
-        f"| rows released from old ceiling={old_cap_rows}"
+def make_model():
+    """Blend of a direct AQI forecast and a PM-average forecast (see
+    AQIForecaster). The method and these tree settings won a 4-fold
+    time-series cross-validation on the training data only (never the test set)."""
+    return AQIForecaster(
+        max_iter=300,
+        learning_rate=0.05,
+        max_leaf_nodes=15,
+        min_samples_leaf=100,
+        l2_regularization=1.0,
     )
 
 
-# ============================================================
-# STEP 6 — NIGHTTIME O3 CORRECTION
-# ============================================================
-print("\nFix 6 — Nighttime O3 correction:")
-df = df.set_index("date")
-df["hour"] = df.index.hour
+def recency_weights(row_dates):
+    """Weight 1 for the newest hour, halving every RECENT_HALF_LIFE_YEARS."""
+    age_years = (row_dates.max() - row_dates).dt.days / 365.25
+    return 0.5 ** (age_years / RECENT_HALF_LIFE_YEARS)
 
-night_mask = (
-    (df["hour"] >= NIGHT_START_HOUR) | (df["hour"] < NIGHT_END_HOUR)
-) & (df["o3"] > NIGHT_O3_THRESHOLD)
 
-n_fixed = night_mask.sum()
-df.loc[night_mask, "o3"] = np.nan
-df["o3"] = df["o3"].interpolate(method="time")
-
-night_hours = (df["hour"] >= NIGHT_START_HOUR) | (df["hour"] < NIGHT_END_HOUR)
-still_high = (night_hours & (df["o3"] > NIGHT_O3_THRESHOLD)).sum()
-df.loc[night_hours & (df["o3"] > NIGHT_O3_THRESHOLD), "o3"] = NIGHT_O3_THRESHOLD
-df = df.drop(columns="hour").reset_index()
-
-print(f"  {n_fixed} nighttime O3 rows corrected")
-print(f"  {still_high} rows hard-capped at {NIGHT_O3_THRESHOLD} µg/m³ after interpolation")
+def stuck_mask(series, min_run):
+    """True for every hour in a run of >= min_run identical readings."""
+    run_id = (series != series.shift()).cumsum()
+    run_length = series.groupby(run_id).transform("size")
+    return series.notna() & (run_length >= min_run)
 
 
 # ============================================================
-# STEP 7 — SMOOTH CAP PLATEAUS + APPLY 2.5x CEILING
+# STEP 1 — LOAD STATION DATA + BASIC CHECKS
 # ============================================================
-print("\nFix 7 — Smooth cap plateaus + apply 2.5x ceiling:")
-df = df.set_index("date")
+raw = pd.read_csv(STATION_HOURLY_FILE, parse_dates=["date"]).set_index("date")
+print(f"Duplicate timestamps: {raw.index.duplicated().sum()}")
+# Strict one-row-per-hour grid, so "consecutive rows" means consecutive hours.
+full_range = pd.date_range(raw.index.min(), raw.index.max(), freq="1h")
+raw = raw.reindex(full_range)
+raw.index.name = "date"
+stations = pd.read_csv(STATIONS_FILE)
+sites = stations["site"].tolist()
+print(f"Stations: {len(sites)}  |  hours: {len(raw)}  "
+      f"({raw.index.min():%Y-%m-%d} to {raw.index.max():%Y-%m-%d}, UTC)")
 
-for col in numeric_cols:
-    old_ceiling = df[col].max()
-    new_ceiling = caps_25[col]
-    at_ceiling = df[col] >= old_ceiling - 0.01
-    run_id = (at_ceiling != at_ceiling.shift()).cumsum()
-    plateau_count = 0
+raw_readings = int(raw.notna().sum().sum())
+print(f"Station readings (hourly averages): {raw_readings:,}")
 
-    for gid, group in df[at_ceiling].groupby(run_id[at_ceiling]):
-        if len(group) >= 2:
-            interior_idx = group.index[1:-1]
-            if len(interior_idx) > 0:
-                df.loc[interior_idx, col] = np.nan
-                plateau_count += 1
+df = raw.copy()
+removed = {}
 
-    df[col] = df[col].interpolate(method="time")
-    df[col] = df[col].clip(upper=new_ceiling)
 
-    remaining_plateaus = (df[col] >= new_ceiling - 0.01).sum()
-    print(
-        f"  {col}: {plateau_count} plateaus smoothed | "
-        f"new ceiling={new_ceiling:.2f} | rows at new ceiling={remaining_plateaus}"
-    )
-
-# --- Post-smooth freeze cleanup ---
-
-print("\n  Post-smooth freeze cleanup:")
-for col in numeric_cols:
-    group_id = (df[col] != df[col].shift(1)).cumsum()
-    run_length = df[col].groupby(group_id).transform("size")
-    mask = run_length >= 5
-
-    if not mask.any():
-        print(f"  {col}: OK")
-        continue
-
-    n_replaced = int(mask.sum())
-    df.loc[mask, col] = np.nan
-    df[col] = df[col].interpolate(method="time")
-    df[col] = df[col].clip(upper=caps_25[col])
-
-    if col == "o3":
-        night_mask2 = (df.index.hour >= NIGHT_START_HOUR) | (df.index.hour < NIGHT_END_HOUR)
-        df.loc[night_mask2 & (df[col] > NIGHT_O3_THRESHOLD), col] = NIGHT_O3_THRESHOLD
-
-    print(f"  {col}: {n_replaced} post-smooth frozen values re-interpolated")
-
-df = df.reset_index()
+def count_and_remove(name, mask):
+    removed[name] = int(mask.sum().sum())
+    df[mask] = np.nan
+    print(f"  {name}: {removed[name]:,} readings removed")
 
 
 # ============================================================
-# STEP 8 — VERIFICATION
+# STEP 2 — IMPOSSIBLE READINGS
 # ============================================================
-print("VERIFICATION")
+print("\nFix 1 — Impossible readings:")
+count_and_remove("zero_or_negative", df <= 0)
+too_high = pd.DataFrame(False, index=df.index, columns=df.columns)
+for col in df.columns:
+    pollutant = "pm2_5" if col.endswith("pm2_5") else "pm10"
+    too_high[col] = df[col] > MAX_PLAUSIBLE[pollutant]
+count_and_remove("above_plausible_max", too_high)
 
-gaps = (df["date"].diff().dropna() > pd.Timedelta("1h")).sum()
-print(f"Time gaps             : {gaps}")
+# PM2.5 is part of PM10, so PM2.5 > PM10 at the same station means one of
+# the two sensors is wrong. We can't tell which: drop both.
+inverted = pd.DataFrame(False, index=df.index, columns=df.columns)
+for site in sites:
+    a, b = f"{site}_pm2_5", f"{site}_pm10"
+    if a in df and b in df:
+        bad = df[a] > df[b]
+        inverted[a] = inverted[b] = bad
+count_and_remove("pm25_above_pm10", inverted)
 
 
-df_tmp = df.set_index("date")
-max_freezes = {}
-for col in numeric_cols:
-    series = df_tmp[col].copy()
-    if col == "o3":
-        night_hrs = (df_tmp.index.hour >= NIGHT_START_HOUR) | (df_tmp.index.hour < NIGHT_END_HOUR)
-        series[night_hrs & (series == NIGHT_O3_THRESHOLD)] = np.nan
-    group_id = (series != series.shift(1)).cumsum()
-    run_lengths_per_row = series.groupby(group_id).transform("size")
-    max_freezes[col] = int(run_lengths_per_row.max())
+# ============================================================
+# STEP 3 — STUCK SENSORS
+# ============================================================
+print(f"\nFix 2 — Stuck sensors (same value {MIN_FREEZE_RUN}+ hours in a row):")
+stuck = pd.DataFrame({col: stuck_mask(df[col], MIN_FREEZE_RUN) for col in df.columns})
+count_and_remove("stuck_sensor", stuck)
 
-freeze_ok = all(v < 5 for v in max_freezes.values())
-print(
-    f"Max freeze runs       : {max(max_freezes.values())} "
-    f"({'good all < 5' if freeze_ok else 'bad'})"
+
+# ============================================================
+# STEP 4 — ONE-HOUR SPIKES
+# ============================================================
+print("\nFix 3 — One-hour spikes:")
+before, after = df.shift(1), df.shift(-1)
+spikes = (
+    (df > SPIKE_FACTOR * before)
+    & (df > SPIKE_FACTOR * after)
+    & (df - np.fmax(before, after) > SPIKE_MIN_JUMP)
+)
+count_and_remove("one_hour_spike", spikes)
+clean_readings = int(df.notna().sum().sum())
+
+
+# ============================================================
+# STEP 5 — CITYWIDE SERIES
+# ============================================================
+# The median across stations: one broken station can't drag it around, and
+# it is close to the city AQI CPCB publishes (an average over stations).
+print("\nCitywide series (median across stations):")
+city = pd.DataFrame(index=full_range)
+city.index.name = "date"
+for pollutant in POLLUTANTS:
+    cols = [c for c in df.columns if c.endswith("_" + pollutant)]
+    values = df[cols]
+    n = values.notna().sum(axis=1)
+    city[pollutant] = values.median(axis=1).where(n >= MIN_STATIONS)
+city["n_stations"] = df[[c for c in df.columns if c.endswith("_pm2_5")]].notna().sum(axis=1)
+
+missing_before = int(city["pm2_5"].isna().sum())
+for pollutant in POLLUTANTS:
+    city[pollutant] = city[pollutant].interpolate(limit=MAX_GAP_FILL, limit_area="inside")
+gaps_filled = missing_before - int(city["pm2_5"].isna().sum())
+city_hours = int(city["pm2_5"].notna().sum())
+print(f"  hours with a citywide value: {city_hours:,} of {len(city):,}")
+print(f"  short gaps (<= {MAX_GAP_FILL}h) filled: {gaps_filled}")
+print("  hours covered per year:")
+print((city["pm2_5"].notna().groupby(city.index.year).mean() * 100).round(0).to_string())
+
+
+# ============================================================
+# STEP 6 — VERIFICATION
+# ============================================================
+print("\nVERIFICATION")
+for pollutant in POLLUTANTS:
+    s = city[pollutant]
+    max_run = int(s.groupby((s != s.shift()).cumsum()).transform("size")[s.notna()].max())
+    print(f"  {pollutant}: min {s.min():.1f}  max {s.max():.1f}  longest identical run {max_run}h")
+print(f"  pm2_5 ~ pm10 corr: {city['pm2_5'].corr(city['pm10']):.3f}  (expect > 0.8)")
+print(f"  pm2_5 > pm10 hours: {(city['pm2_5'] > city['pm10']).sum()}")
+
+city.dropna(subset=POLLUTANTS).round(1).to_csv(CITY_FILE)
+print(f"Saved → {CITY_FILE}")
+
+
+# ============================================================
+# STEP 7 — FEATURE ENGINEERING
+# ============================================================
+# Every feature uses only hour t and earlier. Gaps stay as gaps: lags that
+# reach into a missing stretch are NaN and those rows are dropped later.
+df = city[POLLUTANTS].reset_index()
+date = df["date"]
+
+# No month / day-of-year inputs: they made cross-validation worse. The
+# season reaches the model through the weather and crop-fire inputs, which
+# also capture years that don't follow the usual calendar.
+df["hour_sin"] = np.sin(2 * np.pi * date.dt.hour / 24)
+df["hour_cos"] = np.cos(2 * np.pi * date.dt.hour / 24)
+df["day_of_week"] = date.dt.day_of_week
+
+for col in POLLUTANTS:
+    df[f"{col}_lag1"] = df[col].shift(1)
+    df[f"{col}_lag24"] = df[col].shift(24)
+    df[f"{col}_rolling3"] = df[col].shift(1).rolling(window=3, min_periods=1).mean()
+    df[f"{col}_rolling24"] = df[col].shift(1).rolling(window=24, min_periods=1).mean()
+
+df["pm2_5_raw"] = df["pm2_5"]
+df["pm10_raw"] = df["pm10"]
+
+# Same 0–500 formula on single-hour readings: not the official AQI, but it
+# shows the daily rhythm that the 24-hour average smooths away (dashboard).
+hourly_index = np.fmax(
+    df["pm2_5_raw"].apply(get_pm25_subindex), df["pm10_raw"].apply(get_pm10_subindex)
 )
 
-df["hour"] = df["date"].dt.hour
-night_o3 = df[df["hour"].isin([0, 1, 2, 3])]["o3"]
-print(
-    f"Night O3 (0–3am) max  : {night_o3.max():.2f}  "
-    f"({'good' if night_o3.max() <= NIGHT_O3_THRESHOLD else 'bad'})"
-)
-print(f"Night O3 (0–3am) mean : {night_o3.mean():.2f}")
-
-print("Cliff edges remaining :")
-for col in numeric_cols:
-    cap = caps_25[col]
-    at_cap = df[col] >= cap * 0.98
-    next_val = df[col].shift(-1)
-   
-    safe_denom = df[col].replace(0, np.nan)
-    big_drop = (df[col] - next_val) / safe_denom > 0.40
-    cliff = (at_cap & big_drop).sum()
-    tag = "good" if cliff == 0 else "bad"
-    print(f"  {col}: {cliff} {tag}")
-
-print(f"pm2_5 ~ pm10 corr     : {df['pm2_5'].corr(df['pm10']):.3f}  (expect > 0.85)")
-print(f"no ~ no2 corr         : {df['no'].corr(df['no2']):.3f}  (expect > 0.5)")
-
-df = df.drop(columns="hour")
-print(f"\nFinal shape           : {df.shape}")
-df[numeric_cols] = df[numeric_cols].round(2)
-
-df.to_csv("delhi_aqi_final.csv", index=False)
-print("Saved → delhi_aqi_final.csv")
-
-
 # ============================================================
-# STEP 9 — FEATURE ENGINEERING
+# STEP 8 — OFFICIAL AQI + FORECAST MODEL
 # ============================================================
-df = engineer_features(df)
+# Official CPCB AQI: from 24-hour average PM2.5 / PM10, capped at 500.
+df = add_aqi_now(df, FORECAST_HORIZON)
+df["aqi_lag48"] = df["aqi_now"].shift(48)
+df["aqi_lag168"] = df["aqi_now"].shift(168)  # same hour last week
+aqi_history = df[["date", "aqi_now"]].assign(hourly_index=hourly_index).dropna()
 
-print("\nFeature Engineering Completed Successfully")
-print("Shape after Feature Engineering:", df.shape)
+if USE_WEATHER_FORECAST:
+    df = add_target_window_weather(df, WEATHER_FILE, FORECAST_HORIZON)
+if USE_FIRES:
+    df = add_fire_features(df, FIRES_FILE)
 
-print("\nNew Features Added:")
-print([
-    "hour_sin", "hour_cos",
-    "month_sin", "month_cos",
-    "season_sin", "season_cos",
-    "weekday_sin", "weekday_cos",
-])
-
-print("\nFirst Five Rows:")
-print(df.head())
-
-df.to_csv("delhi_aqi_feature_engineered.csv", index=False)
-print("\nSaved → delhi_aqi_feature_engineered.csv")
-
-
-# ============================================================
-# STEP 10 — AQI TARGET + MODEL TRAINING
-# ============================================================
+# ------------------------------------------------------------
+# FORECAST TARGET: AQI `FORECAST_HORIZON` hours AHEAD
+# ------------------------------------------------------------
+# Each row describes "now" (hour t); the target is the AQI at hour
+# t + FORECAST_HORIZON, which is not yet known at time t.
 target_col = f"aqi_t_plus_{FORECAST_HORIZON}h"
-lead = pd.Timedelta(hours=FORECAST_HORIZON)
-cleaned_aqi = particulate_aqi(df.set_index("date"))
+df[target_col] = df["aqi_now"].shift(-FORECAST_HORIZON)
+# The same AQI's ingredients: average PM2.5 / PM10 of hours t+horizon-23 .. t+horizon.
+# Part of the model forecasts these and applies the CPCB formula.
+pm_target_cols = {p: f"{p}_avg_t_plus_{FORECAST_HORIZON}h" for p in POLLUTANTS}
+for pollutant, column in pm_target_cols.items():
+    df[column] = df[pollutant].rolling(24, min_periods=16).mean().shift(-FORECAST_HORIZON)
 
-# Offline interpolation can use future readings. Forecasts use raw sensor
-# windows, and evaluation requires a PM observation at the target hour.
-readings = pd.read_csv("delhi_aqi.csv", parse_dates=["date"]).set_index("date")
-readings = readings[POLLUTANTS].sort_index().asfreq("h")
-observed_pm = readings[["pm2_5", "pm10"]].notna().all(axis=1)
-complete = readings.notna().all(axis=1).rolling(25).sum().eq(25)
-X = forecast_inputs(readings, FORECAST_HORIZON).loc[complete]
-targets = cleaned_aqi.where(observed_pm).reindex(X.index + lead)
-y = pd.Series(targets.to_numpy(), index=X.index, name=target_col)
-X, y = X.loc[y.notna()], y.dropna()
-if args.weather_history:
-    history = read_weather_history(args.weather_history)
-    weather = history.reindex(X.index + lead)
-    weather.index = X.index
-    if weather.isna().any().any() or not X.index.isin(history.index).all():
-        parser.error("weather history must cover all forecast origins and target hours")
-    print("Perfect-weather experiment: target-hour reanalysis is supplied to the model.")
-    X = X.join(weather)
-elif args.weather_forecasts:
-    weather = issued_weather(args.weather_forecasts, X.index, FORECAST_HORIZON)
-    available = weather.notna().all(axis=1)
-    print(f"Archived weather forecasts cover {available.sum()} / {len(X)} origins")
-    X, y = X.join(weather).loc[available], y.loc[available]
+# The newest hour with data has no target yet: it is what we forecast live.
+target_cols = [target_col, *pm_target_cols.values()]
+latest_row = df[df["aqi_now"].notna()].iloc[[-1]].drop(columns=target_cols)
+df = df.dropna().reset_index(drop=True)
+dates = df.pop("date")
+pm_targets = pd.DataFrame({p: df.pop(c) for p, c in pm_target_cols.items()})
 
-if len(X) < 2:
-    parser.error("too few hours with matching inputs and labels")
-X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, shuffle=False)
-# All retained training targets must precede the first test forecast.
-before_test = X_train.index + lead < X_test.index[0]
-X_train, y_train = X_train.loc[before_test], y_train.loc[before_test]
-if X_train.empty:
-    parser.error("too few training hours before the test period")
+X = df.drop(columns=[target_col])
+y = df[target_col]
+print(f"\nFeatures: {X.shape[1]}  |  usable hours: {len(X):,}")
 
-if FORECAST_HORIZON == 1:
-    model = HistGradientBoostingRegressor(max_iter=300, max_leaf_nodes=15,
-                                          l2_regularization=2, early_stopping=False, random_state=42)
-elif FORECAST_HORIZON == 24:
-    regression = make_pipeline(StandardScaler(), Nystroem(gamma=0.015, n_components=350,
-                                                           random_state=42), Ridge(alpha=2))
-    model = TransformedTargetRegressor(regressor=regression, func=np.log1p, inverse_func=np.expm1)
-else:
-    model = RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1)
-model.fit(X_train, y_train)
+# Chronological split (no shuffling) — the test set is a genuine block of
+# "future" rows the model has never seen, which matters because lag/rolling
+# features make neighboring rows look very similar.
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, shuffle=False
+)
+test_dates = dates.iloc[len(X_train):]
+print(f"Train: {dates.iloc[0]:%Y-%m-%d} to {dates.iloc[len(X_train) - 1]:%Y-%m-%d}  |  "
+      f"test: {test_dates.iloc[0]:%Y-%m-%d} to {test_dates.iloc[-1]:%Y-%m-%d}")
 
-predictions = model.predict(X_test)
+model = make_model()
+model.fit(X_train, y_train, pm_targets.iloc[:len(X_train)],
+          sample_weight=recency_weights(dates.iloc[:len(X_train)]))
+
+predictions = np.clip(model.predict(X_test), 0, 500)
 mae = mean_absolute_error(y_test, predictions)
 r2 = r2_score(y_test, predictions)
 
 # Persistence baseline: "AQI in N hours will equal AQI now".
 # A forecast is only useful if it beats this.
-current_aqi = particulate_aqi(readings.loc[X_test.index])
-baseline_mae = mean_absolute_error(y_test, current_aqi)
-baseline_r2 = r2_score(y_test, current_aqi)
+baseline_mae = mean_absolute_error(y_test, X_test["aqi_now"])
+baseline_r2 = r2_score(y_test, X_test["aqi_now"])
 
 print(f"\nForecast horizon      : {FORECAST_HORIZON} hour(s) ahead")
+print(f"Weather / fires used  : {USE_WEATHER_FORECAST} / {USE_FIRES}")
 print(f"Target Variable Used  : {target_col}")
 print(f"Train / test rows     : {len(X_train)} / {len(X_test)}")
 print(f"Model    MAE / R2     : {mae:.2f} / {r2:.3f}")
 print(f"Baseline MAE / R2     : {baseline_mae:.2f} / {baseline_r2:.3f}  (AQI stays the same)")
 print(f"MAE improvement       : {100 * (1 - mae / baseline_mae):.1f}% better than baseline")
 
-if use_weather:
-    pollutants_only = clone(model)
-    pollutants_only.fit(X_train.drop(columns=WEATHER), y_train)
-    reference = pollutants_only.predict(X_test.drop(columns=WEATHER))
-    print(f"Pollutant-only model on identical test hours, MAE / R2: {mean_absolute_error(y_test, reference):.2f} / {r2_score(y_test, reference):.3f}")
-    if args.weather_history:
-        print("Weather-model metrics above assume perfect knowledge of target-hour weather.")
-        persistence = X_test.copy()
-        persistence[WEATHER] = history.loc[X_test.index, WEATHER]
-        estimate = model.predict(persistence)
-        print(f"Persisting origin weather for 24h, MAE / R2: {mean_absolute_error(y_test, estimate):.2f} / {r2_score(y_test, estimate):.3f}")
+# How often the forecast lands in the right CPCB category (Good, Poor, ...).
+band_names = [name for _, name in AQI_BANDS]
+band_index = lambda values: np.array([band_names.index(aqi_band(v)) for v in values])
+actual_bands = band_index(y_test)
+forecast_bands = band_index(predictions)
+baseline_bands = band_index(X_test["aqi_now"])
+category_accuracy = (forecast_bands == actual_bands).mean()
+category_within_one = (abs(forecast_bands - actual_bands) <= 1).mean()
+baseline_category_accuracy = (baseline_bands == actual_bands).mean()
+print(f"Right AQI category    : {100 * category_accuracy:.1f}% of hours "
+      f"(baseline {100 * baseline_category_accuracy:.1f}%), "
+      f"within one category: {100 * category_within_one:.1f}%")
 
-suffix = "-perfect-weather" if args.weather_history else "-weather" if use_weather else ""
-model_path = Path(f"aqi-{FORECAST_HORIZON}h{suffix}.joblib")
-save_model(model_path, model, FORECAST_HORIZON)
-print(f"Saved forecast model → {model_path}")
+# Error by month of the test period (forecast month = the hour forecast, in UTC).
+by_month = pd.DataFrame({
+    "month": (test_dates + pd.Timedelta(hours=FORECAST_HORIZON)).dt.to_period("M").astype(str).to_numpy(),
+    "model": np.abs(predictions - y_test.values),
+    "no_change": np.abs(X_test["aqi_now"].values - y_test.values),
+    "bias": predictions - y_test.values,
+}).groupby("month").mean().round(1)
+print("\nTest error by month (AQI points; bias > 0 = forecast too high):")
+print(by_month.to_string())
 
-# The published dashboard and its chart captions describe the one-hour run.
-if FORECAST_HORIZON != 1:
-    raise SystemExit(0)
+# Which inputs matter: how much worse the test error gets when each one
+# is shuffled (gradient boosting has no built-in importance scores).
+perm = permutation_importance(
+    model, X_test, y_test, n_repeats=5, random_state=42,
+    scoring="neg_mean_absolute_error", n_jobs=-1,
+)
+importance_df = pd.DataFrame(
+    {"Feature": X.columns, "Importance": perm.importances_mean.clip(min=0)}
+)
+
+# ------------------------------------------------------------
+# SAVE A MODEL FOR LIVE FORECASTS
+# ------------------------------------------------------------
+# The scores above come from the 80/20 split. For live use, retrain on
+# every hour we have, so the model has seen the most recent behaviour.
+final_model = make_model()
+final_model.fit(X, y, pm_targets, sample_weight=recency_weights(dates))
+joblib.dump(
+    {
+        "model": final_model,
+        "features": list(X.columns),
+        "horizon_hours": FORECAST_HORIZON,
+        "use_weather_forecast": USE_WEATHER_FORECAST,
+        "use_fires": USE_FIRES,
+        "recent_half_life_years": RECENT_HALF_LIFE_YEARS,
+    },
+    MODEL_FILE,
+)
+print(f"Model saved → {MODEL_FILE}")
+
+latest_time = latest_row["date"].iloc[0]
+latest_features = latest_row[list(X.columns)]
+if latest_features.isna().any(axis=None):
+    print("Latest forecast       : skipped (weather for the forecast window is missing)")
+else:
+    latest_forecast = float(np.clip(final_model.predict(latest_features)[0], 0, 500))
+    target_time_ist = latest_time + pd.Timedelta(hours=FORECAST_HORIZON) + IST_OFFSET
+    print(
+        f"Latest forecast       : AQI {latest_forecast:.0f} ({aqi_band(latest_forecast)}) "
+        f"for {target_time_ist:%Y-%m-%d %H:%M} IST"
+    )
 
 # --- Feature importance plot ---
-sample = X_test.sample(n=min(1000, len(X_test)), random_state=42)
-importances = permutation_importance(model, sample, y_test.loc[sample.index],
-                                     scoring="neg_mean_absolute_error", n_repeats=3, random_state=42)
-importance_df = pd.DataFrame({"Feature": X.columns, "Importance": importances.importances_mean})
-importance_df = importance_df.nlargest(15, "Importance").sort_values("Importance")
-
+top15 = importance_df.sort_values(by="Importance", ascending=True).tail(15)
 plt.figure(figsize=(10, 8))
-plt.barh(importance_df["Feature"], importance_df["Importance"], color="steelblue")
-plt.xlabel("Increase in MAE after shuffling (AQI points)")
+plt.barh(top15["Feature"], top15["Importance"], color="steelblue")
+plt.xlabel("Increase in test MAE when the feature is shuffled (AQI points)")
 plt.ylabel("Features")
-plt.title(f"Top 15 Feature Importances ({FORECAST_HORIZON}h-ahead forecast)")
+plt.title(f"Top 15 Features ({FORECAST_HORIZON}h-ahead forecast)")
 plt.tight_layout()
 plt.savefig("feature_importance.png")
 print("Chart successfully saved as feature_importance.png!")
@@ -437,90 +385,88 @@ print("Chart successfully saved as feature_importance.png!")
 # Actual vs Predicted AQI
 # ============================================================
 plt.figure(figsize=(8, 8))
-
-# Scatter plot
 plt.scatter(
-    y_test,
-    predictions,
-    color="steelblue",
-    alpha=0.7,
-    edgecolors="black",
-    s=45,
-    label="Predictions"
+    y_test, predictions, color="steelblue", alpha=0.4,
+    edgecolors="black", linewidths=0.3, s=14, label="Forecasts",
 )
-
-# Perfect prediction line (y = x)
-min_val = min(y_test.min(), predictions.min())
-max_val = max(y_test.max(), predictions.max())
-
-plt.plot(
-    [min_val, max_val],
-    [min_val, max_val],
-    color="red",
-    linestyle="--",
-    linewidth=2,
-    label="Perfect Prediction"
-)
-
-# Same scale on both axes
-plt.xlim(min_val, max_val)
-plt.ylim(min_val, max_val)
-
-# Labels and title
+plt.plot([0, 500], [0, 500], color="red", linestyle="--", linewidth=2,
+         label="Perfect forecast")
+plt.xlim(0, 500)
+plt.ylim(0, 500)
 plt.xlabel(f"Actual AQI ({FORECAST_HORIZON}h later)")
 plt.ylabel(f"Forecast AQI ({FORECAST_HORIZON}h ahead)")
-plt.title(f"Actual vs Forecast AQI, {FORECAST_HORIZON}h ahead (gradient boosting)")
-
-# Display evaluation metrics
+plt.title(f"Actual vs Forecast AQI, {FORECAST_HORIZON}h ahead "
+          f"({test_dates.iloc[0]:%b %Y} – {test_dates.iloc[-1]:%b %Y})")
 plt.text(
-    0.05,
-    0.95,
+    0.05, 0.95,
     f"MAE = {mae:.2f}\nR² = {r2:.3f}\nBaseline MAE = {baseline_mae:.2f}",
-    transform=plt.gca().transAxes,
-    fontsize=11,
-    verticalalignment="top",
-    bbox=dict(facecolor="white", edgecolor="gray")
+    transform=plt.gca().transAxes, fontsize=11, verticalalignment="top",
+    bbox=dict(facecolor="white", edgecolor="gray"),
 )
-
 plt.grid(True, alpha=0.3)
-plt.legend()
+plt.legend(loc="lower right")
 plt.tight_layout()
-
 plt.savefig("actual_vs_predicted.png", dpi=300)
-
 print("Chart successfully saved as actual_vs_predicted.png!")
 
 
 # ============================================================
-# STEP 11 — UPDATE DASHBOARD DATA (data.js)
+# STEP 9 — DASHBOARD DATA (data.js)
 # ============================================================
-# Writes this run's model results into data.js so index.html always shows
-# the numbers from the latest run. Only the model keys are replaced; the
-# cleaning stats and AQI patterns already in data.js are kept as they are.
-with open("data.js", encoding="utf-8") as f:
-    dashboard = json.loads(re.search(r"\{.*\}", f.read(), re.S).group(0))
+# Writes this run's numbers into data.js so index.html always matches it.
+aqi_ist = aqi_history.assign(date=aqi_history["date"] + IST_OFFSET)
+month_names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+               "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+hourly = aqi_ist.groupby(aqi_ist["date"].dt.hour)["hourly_index"].mean()
+monthly = aqi_ist.groupby(aqi_ist["date"].dt.month)["aqi_now"].mean()
+daily = aqi_ist.groupby(aqi_ist["date"].dt.date)["aqi_now"].mean()
+bands = aqi_ist["aqi_now"].apply(aqi_band).value_counts()
 
+top_features = importance_df.sort_values("Importance", ascending=False).head(15)
+total_importance = importance_df["Importance"].sum()
 y_test_list = y_test.reset_index(drop=True)
-dashboard.update({
+
+dashboard = {
+    "period_start": f"{aqi_ist['date'].min():%Y-%m-%d}",
+    "period_end": f"{aqi_ist['date'].max():%Y-%m-%d}",
+    "n_stations": len(sites),
+    "station_readings_raw": raw_readings,
+    "station_readings_clean": clean_readings,
+    "removed": removed,
+    "city_hours": city_hours,
+    "gaps_filled": gaps_filled,
+    "features_engineered": X.shape[1],
     "target": target_col,
     "horizon_hours": FORECAST_HORIZON,
+    "uses_weather_forecast": USE_WEATHER_FORECAST,
+    "uses_fires": USE_FIRES,
     "mae": round(mae, 2),
     "r2": round(r2, 3),
     "baseline_mae": round(baseline_mae, 2),
     "baseline_r2": round(baseline_r2, 3),
+    "category_accuracy": round(float(category_accuracy), 3),
+    "category_within_one": round(float(category_within_one), 3),
+    "baseline_category_accuracy": round(float(baseline_category_accuracy), 3),
     "n_train": len(X_train),
     "n_test": len(X_test),
-    "model_input_count": X.shape[1],
+    "train_start": f"{dates.iloc[0]:%Y-%m-%d}",
+    "test_start": f"{test_dates.iloc[0]:%Y-%m-%d}",
+    "test_end": f"{test_dates.iloc[-1]:%Y-%m-%d}",
+    "bucket_counts": {name: int(bands.get(name, 0)) for _, name in AQI_BANDS},
+    "hourly_avg_aqi": {str(h): round(v, 1) for h, v in hourly.items()},
+    "monthly_avg_aqi": {month_names[m - 1]: round(v, 1) for m, v in monthly.items()},
+    "daily_avg_aqi": [{"date": str(d), "aqi": round(v, 1)} for d, v in daily.items()],
     # every 6th test hour keeps the dashboard scatter light
     "scatter": [
         {"actual": float(a), "predicted": round(float(p), 2)}
         for a, p in zip(y_test_list.iloc[::6], predictions[::6])
     ],
+    # share of the total importance, so the dashboard can show percentages
     "feature_importance": [
-        {"feature": f, "importance": round(float(i), 4)}
-        for f, i in importance_df.iloc[::-1].itertuples(index=False, name=None)
+        {"feature": f, "importance": round(float(i / total_importance), 4)}
+        for f, i in zip(top_features["Feature"], top_features["Importance"])
     ],
-})
+}
 
 with open("data.js", "w", encoding="utf-8") as f:
     f.write("const DATA = " + json.dumps(dashboard, ensure_ascii=False) + ";\n")

@@ -1,5 +1,5 @@
+.venv/
 __pycache__/
-aqi-*h*.joblib
-!aqi-1h.joblib
-!aqi-24h-weather.joblib
-weather_forecasts.csv
+aqi_forecast_model.joblib
+/feature_importance.png
+/actual_vs_predicted.png

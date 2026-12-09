@@ -1,6 +1,6 @@
 # Delhi AQI Prediction
 
-This project **forecasts Delhi’s particulate-based Air Quality Index one hour and 24 hours ahead**. A gradient boosting model uses recent pollutant trends for the next hour. A kernel ridge model uses the day’s pollutant levels and a weather forecast for the next day. The dashboard shows the one-hour results.
+A machine-learning pipeline that **forecasts Delhi's official Air Quality Index (AQI) 24 hours ahead** from ten years of hourly PM2.5 and PM10 readings from Delhi's government monitoring stations, the weather, and satellite-detected crop fires, paired with a static, data-driven dashboard that walks through the cleaning, the patterns in the data, and the model results.
 
 ![Dashboard overview](images/dashboard_hero.png)
 
@@ -9,71 +9,103 @@ This project **forecasts Delhi’s particulate-based Air Quality Index one hour 
 
 | File | Purpose |
 |---|---|
-| `main_changes.py` | **The pipeline to run.** See [Bugs fixed along the way](#bugs-fixed-along-the-way) below. |
-| `forecast.py` | Builds the same model inputs at training and prediction time and runs a saved model. |
-| `weather_forecast.py` | Replays day-ahead weather forecasts using only earlier hourly weather. |
-| `delhi_weather_hourly.csv` | NASA POWER hourly Delhi weather in UTC. |
-| `aqi-1h.joblib`, `aqi-24h-weather.joblib` | Trained one-hour and weather-assisted day-ahead models. |
-| `delhi_aqi.csv` | Raw hourly pollutant readings. |
-| `delhi_aqi_final.csv` | Output after anomaly fixing / cleaning. |
-| `delhi_aqi_feature_engineered.csv` | Output after feature engineering on the cleaned history. |
+| `main_changes.py` | **The pipeline to run**: cleaning, citywide series, features, AQI, forecast model, dashboard data. |
+| `aqi_utils.py` | AQI formulas (CPCB), AQI categories, and the AQI, weather and crop-fire feature helpers used by the pipeline. |
+| `download_data.py` | Downloads all raw data again (stations, weather, fires). Not needed to run the pipeline: the data is included. |
+| `delhi_stations_hourly.csv.gz` | Raw hourly PM2.5 and PM10 from 37 Delhi monitoring stations, one column per station and pollutant (UTC). |
+| `delhi_stations.csv` | The stations: name, OpenAQ id(s), whether the CPCB 2022 and 2023–2025 files were used, location. |
+| `delhi_weather.csv` | Hourly Delhi weather (temperature, humidity, wind, rain, pressure, cloud cover, sunlight, boundary-layer height) from ERA5 via Open-Meteo. |
+| `delhi_fires.csv` | Hourly count and power of satellite fire detections over Punjab, Haryana and Delhi (NASA FIRMS, MODIS). |
+| `delhi_aqi_final.csv` | Output: the cleaned citywide hourly PM2.5 / PM10 series (median across stations). |
 | `index.html` | Static dashboard presenting the pipeline stages, data patterns, and model performance. |
 | `images/` | Model charts and dashboard screenshots used in this README. |
-| `data.js` | Precomputed stats (row counts, MAE, R², hourly/monthly AQI patterns, feature importances) consumed by `index.html`. The model results in it are rewritten by the one-hour training run. |
-
-## Bugs fixed along the way
-
-`main_changes.py` fixes three bugs found in earlier versions of the pipeline:
-
-1. **Sensor freeze detection undercounted run lengths.** The earlier `value == shift(1)` check never flags the first value in a frozen run, so it was never replaced. `main_changes.py` groups consecutive equal values directly, capturing the full run.
-2. **Rolling-window features leaked the current hour.** Pandas' `.rolling()` is trailing-inclusive by default, so `pm2_5_rolling3` / `pm10_rolling3` etc. included the very row the AQI target was computed from. Fixed by shifting one step before rolling, so windows only look at strictly past hours.
-3. **AQI was computed from scaled/engineered values instead of raw µg/m³ readings.** The CPCB sub-index formulas (e.g. `x <= 30`, `x <= 60`) assume real-world units, so raw `pm2_5`/`pm10` are preserved separately and used for the AQI target.
-
-The pipeline also uses a **chronological train/test split** (`shuffle=False`) rather than a random split, since lag and rolling features make neighboring hours look artificially similar — a random split would leak information from the test set into training.
+| `data.js` | Numbers for `index.html` (cleaning counts, AQI patterns, model results), rewritten every time `main_changes.py` runs. |
 
 ## Pipeline stages (`main_changes.py`)
 
-1. **Load & sanity checks** — missing values, duplicate timestamps, negative readings.
-2. **Time-gap filling** — reindexes to a continuous hourly range and interpolates.
-3. **Outlier capping** — IQR-based capping, then a wider 2.5× IQR ceiling pass.
-4. **Sensor freeze correction** — replaces runs of ≥5 identical consecutive values (stuck sensors) with interpolated values, run on `no` and `o3`.
-5. **Nighttime O₃ correction** — ozone should fall after dark (it forms from sunlight); implausibly high overnight O₃ readings are interpolated and hard-capped.
-6. **Plateau smoothing** — smooths interior points of flat runs sitting at the outlier ceiling.
-7. **Feature engineering** — calendar features (hour, month, day of week, season, weekend flag), cyclical sin/cos encodings, and lag (1h, 24h) + rolling (3h, 24h) pollutant features.
-8. **AQI target** — the project uses the larger PM2.5/PM10 sub-index from the cleaned readings as an hourly AQI proxy.
-9. **Forecast inputs** — training and inference construct features from 25 consecutive raw hourly readings. Incomplete windows and targets without a PM observation are excluded. The raw CSV has no timezone metadata. This project interprets its timestamps as UTC for weather alignment.
-10. **Training and evaluation** — each model trains on the earlier 80% of eligible hours. The one-hour model uses the change and acceleration in PM2.5 and PM10 over the three most recent readings. The 24-hour model combines log pollutant concentrations, trailing averages, daily and annual cycles, and optional weather using an approximate radial-basis kernel. Training labels must predate the first test forecast. The saved model is the same fitted model used for evaluation.
-11. **Dashboard update** — the one-hour run refreshes the model results in `data.js` and produces the two model charts.
+1. **Load & checks** — every station on a strict one-row-per-hour grid (UTC); duplicate timestamps checked.
+2. **Impossible readings** — zero or negative values, values above 1,000 (PM2.5) / 1,500 µg/m³ (PM10), and hours where a station reports more PM2.5 than PM10 (PM2.5 is part of PM10, so one sensor is wrong) are removed.
+3. **Stuck sensors** — runs of 6+ identical hourly values are removed.
+4. **One-hour spikes** — a value 3× both neighbouring hours and 200+ µg/m³ above them is removed.
+5. **Citywide series** — the median across all stations reporting each hour (at least 2), so one faulty station can't drag the city value around. Gaps of up to 3 hours are interpolated; longer outages are left empty rather than invented.
+6. **Verification** — ranges, longest identical run, PM2.5 ~ PM10 correlation; saves `delhi_aqi_final.csv`.
+7. **Feature engineering** — hour of day and day of week, lag (1h, 24h) and rolling (3h, 24h) PM features, using only hours up to "now".
+8. **Official AQI** — CPCB method: sub-indices from the **24-hour average** PM2.5 and PM10 (at least 16 valid hours), the higher of the two, capped at **500**. AQI 1, 24, 48 hours and one week earlier are inputs too.
+9. **Forecast target** — the AQI 24 hours later. Inputs are what is known now plus the **weather expected over the next 24 hours** (averages over the whole day and over each half of it, the lowest mixing height and its hours of low mixing, and how the coming day differs from the last one) and **crop fires over the last 24 hours**.
+10. **Model training** — the average of three gradient-boosted tree forecasts (`AQIForecaster` in `aqi_utils.py`): one forecasts the AQI directly; the other two forecast **tomorrow's 24-hour average PM2.5 and PM10** (as the change from the last 24 hours' averages) and turn them into AQI with the CPCB formula — exactly how the real AQI is made. Trained on a chronological 80/20 split and compared with a "no change" baseline (AQI tomorrow = AQI now). Recent years get more weight (half-life 2 years), because Delhi's air has changed over the decade. The method, settings, inputs and weighting were chosen by 4-fold time-series cross-validation inside the training data, never the test set.
+11. **Live forecast** — retrains on all hours, saves the model to `aqi_forecast_model.joblib`, and prints the forecast for 24 hours after the newest reading (when the weather for that day is available).
+12. **Dashboard update** — writes everything the dashboard shows into `data.js`.
+
+Running the script also produces `feature_importance.png` (top 15 inputs) and `actual_vs_predicted.png` (forecast vs. actual AQI on the held-out set).
 
 ## Results
 
-Both saved models reduced mean absolute error (MAE) on the same held-out hours as the previous Random Forests. MAE is the average forecast miss in AQI points.
+The model forecasts the AQI **24 hours ahead** and is tested on the most recent 20% of hours (May 2025 – Dec 2026), which it never saw during training.
 
-| Forecast | Test hours | Previous MAE | New MAE | Error reduction | Previous → new R² |
-|---|---:|---:|---:|---:|---:|
-| One hour | 3,721 | 22.35 | **18.80** | 15.9% | 0.968 → 0.976 |
-| 24 hours, replayed weather forecast | 3,516 | 115.19 | **110.94** | 3.7% | 0.462 → 0.499 |
+| Metric | Value |
+|---|---|
+| MAE | 20.6 AQI points |
+| R² | 0.912 |
+| "No change" baseline MAE / R² | 29.4 / 0.846 |
+| Improvement over baseline | 30% smaller error |
+| Right AQI category (Good … Severe) | 77.0% of hours (baseline 65.3%) |
+| Within one category | 99.3% of hours |
+| Train / test split | 46,605 / 11,652 hours |
 
-Model selection used three expanding chronological validation splits within the first 80% of each dataset. Each split trained through 43%, 55% or 67% of eligible hours and validated through 55%, 67% or 80%, respectively. Training targets were required to precede each validation period. The final comparison covers August 2022 through January 2023. One-hour MAE improved in each calendar month in that period. The 24-hour model improved in five of the six months and missed by 1.39 points more on average in November.
+The most important inputs (share of the total permutation importance) are the PM2.5 average over the last 24 hours (42%), the PM10 average over the last 24 hours (22%), the current AQI (11%), the current PM2.5 (3%) and the hours of low mixing expected over the next 24 hours (3%), when a low boundary layer traps smoke near the ground. The last-24-hour averages lead because the PM-average part of the model forecasts tomorrow's averages as a change from them.
 
-Carrying forward the AQI from the latest raw PM reading gave 64.55 MAE at one hour and 150.41 at 24 hours on the respective test hours. The reference target comes from cleaned PM readings, so sensor anomalies affect this comparison.
+**About the weather inputs:** when training on history, the observed weather stands in for a weather forecast, so these scores are a best case. Real weather forecasts for the next 24 hours are usually close, but not perfect.
 
-### Day-ahead weather experiment
+### Why the data changed
 
-Each row compares two day-ahead kernel ridge models on identical hours within that experiment. Lower mean absolute error (MAE) is better.
+The first versions used two years (Nov 2020 – Jan 2023) of pollution values for a single point in Delhi. The pipeline now uses the **measurements of Delhi's official monitoring stations** (CPCB, DPCC, IMD, IITM) from 2016 to 2026, from the [OpenAQ](https://openaq.org/) archive and CPCB's own data repository. More history means the model has seen many winters, Diwalis and crop-burning seasons instead of two.
 
-| Weather available to the AQI model | Test hours | Pollutants only, MAE / R² | With weather, MAE / R² |
-|---|---:|---:|---:|
-| Day-ahead weather estimated from past observations | 3,516 | 111.07 / 0.498 | **110.94 / 0.499** |
-| Weather that actually occurred at the target hour | 3,688 | 108.88 / 0.533 | **95.09 / 0.630** |
+Before the gap below was filled, a test on Nov 2025 – Dec 2026 showed what the longer history is worth: training on 2016–2025 instead of only Nov 2020 – Oct 2022 cut the next-day error from 32.5 to 27.4 AQI points. The error numbers are lower than the old 41.0 partly because station medians are smoother than single-point values; the "no change" baseline also dropped, from 66.4 to 30.9, so compare each to its own baseline.
 
-The first experiment replays a local weather forecast. Every month, a ridge regression learns to predict tomorrow’s temperature, humidity, wind and rain using earlier weather outcomes, recent conditions and calendar features. Its first month of training history accounts for the different test windows. This replay assumes contemporaneous observations with the same quality as the retrospective weather archive. Accuracy with a live provider’s issued forecasts remains unmeasured.
+**Filling the gap:** OpenAQ has no Delhi data from November 2022 to February 2025. That hole is filled from CPCB's own [data repository](https://airquality.cpcb.gov.in/ccr/#/repository/data). The site needs a captcha (and does not answer outside India), so the files come from two public GitHub copies of it:
 
-The second experiment measures sensitivity to perfect target-hour weather. Replacing that input at prediction time with the weather at the forecast origin raised MAE to 114.23.
+- **2022:** 15-minute readings of 37 Delhi stations from the [Vonter/india-cpcb-aqi](https://github.com/Vonter/india-cpcb-aqi) archive (ODbL licence). `download_data.py` reads only the Delhi part of its 490 MB Parquet file (about 11 MB). Its timestamps are labelled UTC but are really Delhi time: moved back 5½ hours, its hourly averages are identical to OpenAQ's on the hours both have (median difference 0.0 µg/m³). Besides November–December 2022, it also fills OpenAQ's outages earlier in 2022.
+- **2023–2025:** hourly files of 12 stations from [Riyan-Aggarwal/delhi_pollution_level](https://github.com/Riyan-Aggarwal/delhi_pollution_level), which downloaded them by hand. Checked against OpenAQ on the hours both have (2025): once CPCB's timestamps are moved 5 hours back, the two agree almost exactly (correlation 0.99+, a few µg/m³ apart).
+
+Two of those 2023–2025 files (CPCB sites 107 and 109, named "Pusa IITM" and "Lodhi Road" there) are the IMD monitors at Pusa and Lodhi Road that OpenAQ also has. They used to be stored as two extra stations, so from 2025 on those two monitors counted twice in the city median; they are now merged into the OpenAQ stations. Only shorter outages in 2018–2021 remain.
+
+Filling the 2023–2025 gap helped a little (next-day error 25.1 → 24.4 on Jul 2025 – Dec 2026). Filling 2022 did not change the error on those test hours (24.37 → 24.41), but it adds about 7,000 training hours and makes the history complete.
+
+A modelled 2023–2025 series (CAMS via Open-Meteo) was also checked as a filler, but it disagreed badly with the stations (AQI correlation 0.28, off by 111 points on average, double the stations' AQI in summer and far too low in winter), so it is not used.
+
+### Why the AQI changed
+
+Earlier versions calculated the AQI from **single-hour** PM readings with no upper limit, so about 19% of hours had "AQI" values above 500 (up to 842), which the Indian scale does not allow. The AQI now follows the official CPCB method (24-hour averages, capped at 500).
+
+Because a 24-hour average changes slowly, a 1-hour-ahead forecast is almost trivial (error about 1 point), so the pipeline forecasts the next day instead.
+
+### How the accuracy was improved
+
+Every change was judged by 4-fold time-series cross-validation on the training years only (lower = better); the test period was never used to choose. Starting from the previous model (cross-validation error 30.4):
+
+| Change | Cross-validation error |
+|---|---|
+| Previous model | 30.4 |
+| + weather over each half of the next day, lowest mixing height, hours of low mixing | 29.7 |
+| + how the coming day's weather differs from the last 24 hours | 29.4 |
+| Train the direct AQI model on absolute error (the error we score) | 29.0 |
+| Forecast tomorrow's 24-hour PM2.5 and PM10 averages, then apply the CPCB formula | 28.0 |
+| Average of the direct AQI model and the two PM-average models | 27.4 |
+| Larger trees (15 leaves, learning rate 0.05) | **26.3** |
+
+On the held-out test period the next-day error fell from 24.1 to 20.6 AQI points ("no change": 29.4), and the right AQI category went from 72% to 77% of hours.
+
+Tried and not kept: the gap between the north-west stations and the city median and how much stations disagree (gain under 0.1), PM trends over 3–12 hours, days to Diwali (much worse: only ten Diwalis to learn from), 72-hour and one-week fire totals, fires × north-west wind, and predicting the change in AQI.
+
+### What else was tried
+
+Crop-fire counts improve the error only slightly (about 1%): burning has dropped sharply since 2024, so recent seasons carry less smoke from Punjab and Haryana. The 72-hour and one-week fire totals and a smoke-toward-Delhi wind feature did not help in cross-validation. Earlier experiments on the old data also found no gain from predicting the change in AQI, a ventilation index, Extra Trees or Random Forest.
+
+The model beats "no change" in every full month of the test period except November 2026: forecasts there were about 29 points too high on average (error 43 vs 38 for "no change"), as the model expected the smoke of earlier Novembers. November 2025 was fine (32 vs 35). `main_changes.py` prints this month-by-month table.
 
 ### Model charts
 
-| 1-hour-ahead forecast vs. actual AQI (held-out hours) | Top 15 feature importances |
+| Next-day forecast vs. actual AQI (held-out hours) | Top 15 inputs |
 |---|---|
 | ![Actual vs predicted AQI](images/actual_vs_predicted.png) | ![Feature importance](images/feature_importance.png) |
 
@@ -100,33 +132,30 @@ Open `index.html` to explore these interactively.
 ## Running it locally
 
 ```bash
-python -m pip install pandas numpy scikit-learn==1.9.0 matplotlib joblib
-python forecast.py aqi-1h.joblib delhi_aqi.csv
-```
-
-The command uses the latest 25 hours in the sample file. For a current prediction, replace it with fresh hourly readings using the same columns and units (µg/m³). The output identifies the last reading, the forecast time in UTC and the predicted AQI. Use trusted model files. The saved models were built with scikit-learn 1.9.0.
-
-To replay the day-ahead forecast for the dataset’s last reading:
-
-```bash
-python weather_forecast.py delhi_weather_hourly.csv > weather_forecasts.csv
-python forecast.py aqi-24h-weather.joblib delhi_aqi.csv --weather-forecasts weather_forecasts.csv
-```
-
-For live use, supply a CSV with **issued_at**, **valid_at**, **T2M** (°C), **RH2M** (%), **WS10M** (m/s) and **PRECTOTCORR** (mm/hour). Use UTC or include an explicit UTC offset. The predictor selects the latest weather forecast available by the last pollutant reading and valid exactly 24 hours later. Supply weather from your provider or run the local weather model on updated hourly history.
-
-To retrain either saved model or reproduce the perfect-weather experiment:
-
-```bash
+pip install pandas numpy scikit-learn matplotlib joblib
 python main_changes.py
-python main_changes.py --horizon 24 --weather-forecasts weather_forecasts.csv
-python main_changes.py --horizon 24 --weather-history delhi_weather_hourly.csv
 ```
 
-The first two commands write `aqi-1h.joblib` and `aqi-24h-weather.joblib`. The last writes a separate `aqi-24h-perfect-weather.joblib`. Omitting both weather options trains a pollutant-only model for the selected horizon. Open `index.html` to view the one-hour dashboard.
+This reads the station, weather and fire files, runs the full pipeline, prints diagnostics for each cleaning step, writes `delhi_aqi_final.csv`, `feature_importance.png`, `actual_vs_predicted.png` and `aqi_forecast_model.joblib`, prints the latest next-day forecast, and updates `data.js`. Copy the two charts into `images/` to refresh the README.
+
+To view the dashboard, just open `index.html` in a browser — it reads its numbers from `data.js`, so no server is required.
 
 ## Data
 
-Hourly pollutant data (CO, NO, NO₂, SO₂, O₃, PM2.5, PM10, NH₃) from Delhi monitoring stations, spanning November 2020 to January 2023 (~18.8K raw hourly rows before gap-filling).
+- **Air quality:** hourly averages of PM2.5 and PM10 from 37 Delhi monitoring stations run by CPCB, DPCC, IMD and IITM, Feb 2016 – Dec 2026 (about 2.9 million station-hours): from the [OpenAQ](https://openaq.org/) public archive, and from the [CPCB data repository](https://airquality.cpcb.gov.in/ccr/#/repository/data) through [Vonter/india-cpcb-aqi](https://github.com/Vonter/india-cpcb-aqi) (2022, ODbL) and [Riyan-Aggarwal/delhi_pollution_level](https://github.com/Riyan-Aggarwal/delhi_pollution_level) (2023–2025). Government of India public data.
+- **Weather:** ERA5 reanalysis via [Open-Meteo](https://open-meteo.com/) (CC BY 4.0).
+- **Crop fires:** [NASA FIRMS](https://firms.modaps.eosdis.nasa.gov/) MODIS active-fire detections over Punjab, Haryana and Delhi.
 
-The weather archive contains 18,968 hourly records for Delhi (28.614° N, 77.209° E), aligned to the pollutant file from 2020-11-25 01:00 to 2023-01-24 08:00 UTC. It uses NASA POWER's MERRA-2-derived meteorology. [Download the source data](https://power.larc.nasa.gov/api/temporal/hourly/point?parameters=T2M,RH2M,WS10M,PRECTOTCORR&community=RE&longitude=77.209&latitude=28.614&start=20201125&end=20230124&time-standard=UTC&format=CSV) · [NASA POWER hourly API](https://power.larc.nasa.gov/docs/services/api/temporal/hourly/)
+All timestamps are UTC; the dashboard shows Delhi time (IST).
+
+To download everything again (about 40 minutes; NASA's request limit makes the fire download alone take ~25). The station download also needs `pyarrow`, to read the 2022 CPCB archive:
+
+```bash
+pip install pyarrow
+export FIRMS_MAP_KEY=your_free_nasa_key
+python download_data.py
+```
+
+### Forecasting live
+
+Run `python download_data.py stations` and `python download_data.py fires` for the newest readings, add the weather forecast for the next 24 hours to `delhi_weather.csv` (for example from a free weather-forecast API), and run `python main_changes.py`. The forecast is printed near the end of the output.

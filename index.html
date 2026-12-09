@@ -205,9 +205,9 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
 
 <header class="hero">
   <div class="wrap">
-    <div class="eyebrow"><span class="dot"></span> Delhi, Nov 2020 – Jan 2023 · hourly sensor data</div>
-   <h1>We built a model to forecast <span class="accent">Delhi's Air Quality</span> an hour before it happens.</h1>
-    <p class="hero-sub">A gradient boosting model uses hourly pollution readings to forecast Delhi’s PM-based Air Quality Index <span id="heroHorizon">one hour</span> ahead — off by an average of <span id="heroMAE">19</span> points, with <span id="heroGain">71%</span> lower mean absolute error than carrying the latest raw AQI forward.</p>
+    <div class="eyebrow"><span class="dot"></span> Delhi, <span id="heroPeriod">2016 – 2026</span> · <span id="heroStations">34</span> official monitoring stations</div>
+   <h1>We built a model to forecast <span class="accent">Delhi's Air Quality</span> a day before it happens.</h1>
+    <p class="hero-sub">Ten years of hourly readings from Delhi's government monitoring stations, cleaned of sensor glitches, combined with the weather forecast and satellite-detected crop fires, and turned into a gradient-boosted model that forecasts the official Air Quality Index <span id="heroHorizon">24 hours</span> ahead — off by an average of <span id="heroMAE">41</span> points on the 0–500 scale, and <span id="heroGain">38%</span> more accurate than assuming tomorrow will be like today.</p>
 
     <div class="spectrum-bar" id="heroSpectrum"></div>
     <div class="spectrum-labels">
@@ -217,8 +217,8 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
     <div class="hero-stats reveal" id="heroStats">
       <div class="hero-stat"><div class="num" id="statR2">–</div><div class="lbl">R² on unseen future hours</div></div>
       <div class="hero-stat"><div class="num" id="statMAE">–</div><div class="lbl">Forecast error (AQI pts)</div></div>
-      <div class="hero-stat"><div class="num" id="statRows">–</div><div class="lbl">Hourly readings used</div></div>
-      <div class="hero-stat"><div class="num" id="statFeat">–</div><div class="lbl">Model inputs</div></div>
+      <div class="hero-stat"><div class="num" id="statRows">–</div><div class="lbl">Hours of citywide data</div></div>
+      <div class="hero-stat"><div class="num" id="statFeat">–</div><div class="lbl">Monitoring stations</div></div>
     </div>
   </div>
 </header>
@@ -227,44 +227,44 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
   <div class="wrap">
     <div class="section-head reveal">
       <div class="section-tag">01 — What this project does</div>
-      <h2>From a raw sensor feed to a next-hour forecast</h2>
-      <p class="section-desc">Five stages, run in order, turn a noisy CSV of hourly pollutant readings into a working predictor of Delhi's Air Quality Index.</p>
+      <h2>From raw station feeds to a next-day forecast</h2>
+      <p class="section-desc">Five stages, run in order, turn noisy hourly readings from dozens of monitoring stations into a working predictor of Delhi's Air Quality Index.</p>
     </div>
     <div class="pipeline">
       <div class="pstep reveal">
         <div class="pnum">01</div>
         <div>
-          <h3>Diagnose the sensors</h3>
-          <p>Check every column for missing values, duplicate timestamps, and physically impossible negative readings before touching anything.</p>
-          <div class="tagrow"><span class="tag">co · no · no2 · o3 · so2</span><span class="tag">pm2.5 · pm10 · nh3</span></div>
+          <h3>Collect the data</h3>
+          <p>Hourly PM2.5 and PM10 from Delhi's CPCB, DPCC, IMD and IITM monitoring stations (via OpenAQ, plus CPCB's own data repository for 2022–2025), hourly weather (ERA5) and satellite fire detections over Punjab and Haryana (NASA FIRMS).</p>
+          <div class="tagrow"><span class="tag">pm2.5 · pm10</span><span class="tag">weather</span><span class="tag">crop fires</span></div>
         </div>
       </div>
       <div class="pstep reveal">
         <div class="pnum">02</div>
         <div>
-          <h3>Fill the time gaps</h3>
-          <p>Reindex to a strict one-reading-per-hour grid and interpolate across any hour the sensors missed, so every downstream step sees a continuous timeline.</p>
+          <h3>Clean every station</h3>
+          <p>Put each station on a strict one-reading-per-hour grid, then remove impossible readings (zero, negative, absurdly high, or PM2.5 above PM10), sensors stuck repeating one value, and one-hour spikes.</p>
         </div>
       </div>
       <div class="pstep reveal">
         <div class="pnum">03</div>
         <div>
-          <h3>Correct anomalies</h3>
-          <p>Cap statistical outliers, unfreeze sensors that got stuck repeating one value, and fix ozone readings that stayed implausibly high overnight — when there's no sunlight left to produce ozone.</p>
+          <h3>Combine into one city</h3>
+          <p>Take the median across all stations reporting each hour, so one faulty station can't drag the city value around. Gaps of up to three hours are interpolated; longer outages are left out rather than invented.</p>
         </div>
       </div>
       <div class="pstep reveal">
         <div class="pnum">04</div>
         <div>
           <h3>Engineer the features</h3>
-          <p>Add time-of-day and season as smooth cyclical signals, plus lagged and rolling pollutant history — using only what would have been known at that hour, with no peeking at the future.</p>
+          <p>Add time-of-day and season as smooth cyclical signals, lagged and rolling pollution history, the weather expected over the next day and yesterday's crop fires — using only what would be known at that hour.</p>
         </div>
       </div>
       <div class="pstep reveal">
         <div class="pnum">05</div>
         <div>
           <h3>Compute AQI and train</h3>
-          <p>Derive the hourly AQI target from cleaned PM2.5 and PM10 sub-indices, then train a gradient boosting model to forecast the AQI one hour ahead from everything known at the current hour — tested on a chronological split, only on hours the model never trained on.</p>
+          <p>Derive the official CPCB AQI from 24-hour average PM2.5 and PM10 (capped at 500), then forecast tomorrow's AQI two ways from everything known now plus the weather forecast for the next 24 hours: directly, and by forecasting tomorrow's average PM2.5 and PM10 and applying the CPCB formula, averaging the forecasts — tested on a chronological split, only on hours the model never trained on.</p>
         </div>
       </div>
     </div>
@@ -276,19 +276,19 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
     <div class="section-head reveal">
       <div class="section-tag">02 — The data</div>
       <h2>What the cleaning stage actually caught</h2>
-      <p class="section-desc">The raw feed looked complete — no nulls, no duplicates — but the sensors had quieter problems: readings that got stuck, and outliers that would have thrown the model off.</p>
+      <p class="section-desc">Government stations are the best data Delhi has, but over millions of readings they still go wrong: sensors report zero or nonsense, get stuck on one value, or jump for a single hour.</p>
     </div>
 
     <div class="grid-cards reveal">
-      <div class="card"><div class="cnum" id="c1">–</div><div class="clbl">Readings before cleaning</div></div>
-      <div class="card"><div class="cnum" id="c2">–</div><div class="clbl">Readings after gap-filling</div></div>
-      <div class="card"><div class="cnum" style="color:var(--poor)" id="c3">–</div><div class="clbl">Outlier values capped</div></div>
-      <div class="card"><div class="cnum" style="color:var(--verypoor)" id="c4">–</div><div class="clbl">Frozen sensor values fixed</div></div>
+      <div class="card"><div class="cnum" id="c1">–</div><div class="clbl">Hourly station readings</div></div>
+      <div class="card"><div class="cnum" style="color:var(--moderate)" id="c2">–</div><div class="clbl">Impossible readings removed</div></div>
+      <div class="card"><div class="cnum" style="color:var(--poor)" id="c3">–</div><div class="clbl">Stuck-sensor readings removed</div></div>
+      <div class="card"><div class="cnum" style="color:var(--verypoor)" id="c4">–</div><div class="clbl">One-hour spikes removed</div></div>
     </div>
 
     <div class="panel reveal" style="margin-top:14px;">
-      <div class="chart-title">Nighttime ozone correction</div>
-      <p style="color:var(--text-dim);font-size:14px;max-width:640px;">Ozone forms from sunlight hitting pollutants, so it should fall after dark. <span id="nightCount" style="color:var(--text);font-family:var(--font-mono);"></span> overnight readings that stayed above a plausible threshold were smoothed and capped — visible as the flattened floor in the hourly pattern below.</p>
+      <div class="chart-title">PM2.5 can't be bigger than PM10</div>
+      <p style="color:var(--text-dim);font-size:14px;max-width:640px;">PM2.5 is the fine part of PM10, so a station reporting more PM2.5 than PM10 has a faulty sensor. <span id="invCount" style="color:var(--text);font-family:var(--font-mono);"></span> such readings were removed. OpenAQ has no Delhi data from November 2022 to February 2025. That hole is filled from CPCB's own data repository: 15-minute readings of 37 stations for 2022 and hourly files of 12 stations for 2023–2025. The 2022 readings also fill OpenAQ's outages earlier that year.</p>
     </div>
   </div>
 </section>
@@ -298,12 +298,12 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
     <div class="section-head reveal">
       <div class="section-tag">03 — What the cleaned data shows</div>
       <h2>Delhi's air has a rhythm</h2>
-      <p class="section-desc">Once cleaned, two years of readings reveal clear daily and seasonal patterns — the same patterns the model leans on to forecast.</p>
+      <p class="section-desc">Once cleaned, a decade of readings reveals clear daily and seasonal patterns — the same patterns the model leans on to forecast.</p>
     </div>
 
     <div class="chart-row reveal">
       <div class="panel">
-        <div class="chart-title">Average AQI by hour of day</div>
+        <div class="chart-title">Pollution by hour of day (single-hour PM index, Delhi time)</div>
         <div class="chart-wrap"><svg id="hourlyChart" viewBox="0 0 560 260" width="100%"></svg></div>
       </div>
       <div class="panel">
@@ -313,7 +313,7 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
     </div>
 
     <div class="panel reveal" style="margin-top:20px;">
-      <div class="chart-title">Daily average AQI, full period</div>
+      <div class="chart-title">Daily average AQI, full period (gaps = no station data)</div>
       <div class="chart-wrap"><svg id="dailyChart" viewBox="0 0 1000 220" width="100%"></svg></div>
     </div>
 
@@ -330,12 +330,12 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
     <div class="section-head reveal">
       <div class="section-tag">04 — The prediction</div>
       <h2>How well the model actually forecasts</h2>
-      <p class="section-desc">Tested only on the most recent 20% of hours — a genuine future the model never trained on — not a random shuffled sample. The yardstick is the simplest possible forecast: “the AQI an hour from now will be the same as now”.</p>
+      <p class="section-desc">Tested only on the most recent 20% of hours (<span id="testPeriod">Nov 2025 – Dec 2026</span>) — a genuine future the model never trained on — not a random shuffled sample. The yardstick is the simplest possible forecast: “the AQI 24 hours from now will be the same as now”. Weather inputs use the observed weather in place of a forecast, so scores are a best case.</p>
     </div>
 
     <div class="chart-row reveal">
       <div class="panel">
-        <div class="chart-title">1-hour-ahead forecast vs. actual AQI (test hours)</div>
+        <div class="chart-title">Next-day forecast vs. actual AQI (test hours)</div>
         <div class="chart-wrap"><svg id="scatterChart" viewBox="0 0 480 480" width="100%"></svg></div>
         <div class="legend">
           <span><span class="sw" style="background:var(--poor)"></span>forecast</span>
@@ -343,7 +343,7 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
         </div>
       </div>
       <div class="panel">
-        <div class="chart-title">Increase in MAE when a feature is shuffled</div>
+        <div class="chart-title">What the model leans on most</div>
         <div class="chart-wrap"><svg id="importanceChart" viewBox="0 0 460 480" width="100%"></svg></div>
       </div>
     </div>
@@ -359,9 +359,9 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
 
 <footer>
   <div class="wrap">
-    <p>This project estimates hourly AQI from the PM2.5 and PM10 sub-indices. Gradient boosting forecasts the AQI one hour ahead from the current hour's readings, lagged pollutant history, rolling averages, and time features. The model also tracks how fast PM2.5 and PM10 are rising or falling.</p>
+    <p>AQI follows the CPCB method: 24-hour average PM2.5 and PM10, capped at 500, from the median of Delhi's monitoring stations. The model averages three gradient-boosted tree forecasts of the AQI 24 hours ahead (one direct, two via tomorrow's average PM2.5 and PM10 and the CPCB formula) from the current hour's readings, AQI history, rolling averages, cyclical time features, the weather expected over the next day and recent crop fires, split chronologically so the test set is genuinely unseen future data. Data: CPCB / DPCC / IMD / IITM stations via OpenAQ and the CPCB data repository (2022 via the Vonter/india-cpcb-aqi archive, ODbL; 2023–2025 via Riyan-Aggarwal/delhi_pollution_level); weather: ERA5 via Open-Meteo (CC BY 4.0); fires: NASA FIRMS (MODIS).</p>
     <div class="foot-links">
-      <span>delhi_aqi.csv → cleaning → feature engineering → gradient boosting</span>
+      <span>delhi_stations_hourly.csv.gz + delhi_weather.csv + delhi_fires.csv → cleaning → citywide series → next-day forecast</span>
     </div>
     <div class="credits">Made by Nishita Kumari, Shaurya Srivastava, Gauri Bansal, Sarvendra V. Balraj Singh &amp; Atharva Singh — built to make Delhi's air a little easier to read.</div>
   </div>
@@ -394,16 +394,20 @@ function fmt(n){ return n.toLocaleString('en-US'); }
 // ---- hero + metric numbers ----
 document.getElementById('statR2').textContent = DATA.r2.toFixed(2);
 document.getElementById('statMAE').textContent = '±' + DATA.mae.toFixed(1);
-document.getElementById('statRows').textContent = fmt(DATA.n_train + DATA.n_test);
-document.getElementById('statFeat').textContent = DATA.model_input_count;
+document.getElementById('statRows').textContent = fmt(DATA.city_hours);
+document.getElementById('statFeat').textContent = DATA.n_stations;
 
-document.getElementById('c1').textContent = fmt(DATA.rows_before);
-document.getElementById('c2').textContent = fmt(DATA.rows_after_gap_fill);
-const totalCapped = Object.values(DATA.anomaly_fixes.outliers_capped).reduce((a,b)=>a+b,0);
-document.getElementById('c3').textContent = fmt(totalCapped);
-const totalFrozen = Object.values(DATA.anomaly_fixes.sensor_freeze_fixed).reduce((a,b)=>a+b,0);
-document.getElementById('c4').textContent = fmt(totalFrozen);
-document.getElementById('nightCount').textContent = fmt(DATA.anomaly_fixes.night_o3_corrected);
+const R = DATA.removed;
+document.getElementById('c1').textContent = fmt(DATA.station_readings_raw);
+document.getElementById('c2').textContent = fmt(R.zero_or_negative + R.above_plausible_max + R.pm25_above_pm10);
+document.getElementById('c3').textContent = fmt(R.stuck_sensor);
+document.getElementById('c4').textContent = fmt(R.one_hour_spike);
+document.getElementById('invCount').textContent = fmt(R.pm25_above_pm10);
+
+const monthYear = d => new Date(d + 'T00:00:00').toLocaleDateString('en-US', {month:'short', year:'numeric'});
+document.getElementById('heroPeriod').textContent = monthYear(DATA.period_start) + ' – ' + monthYear(DATA.period_end);
+document.getElementById('heroStations').textContent = DATA.n_stations;
+document.getElementById('testPeriod').textContent = monthYear(DATA.test_start) + ' – ' + monthYear(DATA.test_end);
 
 document.getElementById('m1').textContent = DATA.r2.toFixed(3);
 document.getElementById('m2').textContent = DATA.mae.toFixed(2) + ' pts';
@@ -522,13 +526,16 @@ function el(tag, attrs){
   });
 })();
 
-// ---- daily area chart (full period) ----
+// ---- daily area chart (full period, real time axis: gaps stay empty) ----
 (function(){
   const svg = document.getElementById('dailyChart');
   const W=1000,H=220,padL=40,padR=10,padT=10,padB=24;
-  const data = DATA.daily_avg_aqi;
+  const DAY = 86400000;
+  const data = DATA.daily_avg_aqi.map(d=>({...d, t: Date.parse(d.date + 'T00:00:00Z')}));
+  const t0 = data[0].t, t1 = data[data.length-1].t;
   const maxV = Math.max(...data.map(d=>d.aqi))*1.05;
-  const stepX = (W-padL-padR)/(data.length-1);
+  const X = t => padL + (t-t0)/(t1-t0)*(W-padL-padR);
+  const Y = v => padT + (H-padT-padB)*(1-v/maxV);
 
   [0,0.5,1].forEach(f=>{
     const y = padT + (H-padT-padB)*(1-f);
@@ -536,25 +543,32 @@ function el(tag, attrs){
     svg.appendChild(Object.assign(el('text',{x:2,y:y+3,class:'axis-label'}),{textContent:Math.round(maxV*f)}));
   });
 
-  let path = '';
-  data.forEach((d,i)=>{
-    const x = padL + i*stepX;
-    const y = padT + (H-padT-padB)*(1-d.aqi/maxV);
-    path += (i===0?'M':'L') + x + ',' + y + ' ';
-  });
-  const areaPath = path + `L${padL+(data.length-1)*stepX},${H-padB} L${padL},${H-padB} Z`;
-  svg.appendChild(el('path',{d:areaPath, fill:'var(--verypoor)', opacity:0.10}));
-  svg.appendChild(el('path',{d:path, fill:'none', stroke:'var(--verypoor)', 'stroke-width':1.4}));
+  // year labels at each 1 January
+  for(let yr = new Date(t0).getUTCFullYear()+1; yr <= new Date(t1).getUTCFullYear(); yr++){
+    const x = X(Date.UTC(yr,0,1));
+    svg.appendChild(el('line',{x1:x,x2:x,y1:padT,y2:H-padB,class:'gridline','stroke-dasharray':'2,2'}));
+    svg.appendChild(Object.assign(el('text',{x:x+4,y:H-8,class:'axis-label'}),{textContent:yr}));
+  }
 
-  // year labels
-  const yearsSeen = new Set();
+  // split into runs of consecutive days; a gap of more than 3 days breaks the line
+  const runs = [];
   data.forEach((d,i)=>{
-    const yr = d.date.slice(0,4);
-    if(!yearsSeen.has(yr) && i>2){
-      yearsSeen.add(yr);
-      const x = padL + i*stepX;
-      svg.appendChild(el('line',{x1:x,x2:x,y1:padT,y2:H-padB,class:'gridline','stroke-dasharray':'2,2'}));
-      svg.appendChild(Object.assign(el('text',{x:x+4,y:H-8,class:'axis-label'}),{textContent:yr}));
+    if(i===0 || d.t - data[i-1].t > 3*DAY) runs.push([]);
+    runs[runs.length-1].push(d);
+  });
+  runs.forEach(run=>{
+    const line = run.map((d,i)=>(i===0?'M':'L') + X(d.t).toFixed(1) + ',' + Y(d.aqi).toFixed(1)).join(' ');
+    const area = line + ` L${X(run[run.length-1].t).toFixed(1)},${H-padB} L${X(run[0].t).toFixed(1)},${H-padB} Z`;
+    svg.appendChild(el('path',{d:area, fill:'var(--verypoor)', opacity:0.10}));
+    svg.appendChild(el('path',{d:line, fill:'none', stroke:'var(--verypoor)', 'stroke-width':1}));
+  });
+
+  // label the long gap (no OpenAQ data for Delhi)
+  runs.slice(1).forEach((run,i)=>{
+    const prev = runs[i], gapStart = prev[prev.length-1].t, gapEnd = run[0].t;
+    if(gapEnd - gapStart > 180*DAY){
+      const x = (X(gapStart)+X(gapEnd))/2;
+      svg.appendChild(Object.assign(el('text',{x, y:padT+(H-padT-padB)/2,'text-anchor':'middle',class:'axis-label'}),{textContent:'no data'}));
     }
   });
 
@@ -563,12 +577,14 @@ function el(tag, attrs){
   const hitArea = el('rect',{x:padL,y:padT,width:W-padL-padR,height:H-padT-padB,fill:'transparent'});
   hitArea.addEventListener('mousemove', e=>{
     const rect = svg.getBoundingClientRect();
-    const scaleX = W/rect.width;
-    const mx = (e.clientX-rect.left)*scaleX;
-    const i = Math.max(0,Math.min(data.length-1, Math.round((mx-padL)/stepX)));
-    const d = data[i];
-    hoverLine.setAttribute('x1', padL+i*stepX);
-    hoverLine.setAttribute('x2', padL+i*stepX);
+    const mx = (e.clientX-rect.left)*W/rect.width;
+    const t = t0 + (mx-padL)/(W-padL-padR)*(t1-t0);
+    let lo = 0, hi = data.length-1;  // nearest day with data
+    while(hi-lo>1){ const mid=(lo+hi)>>1; if(data[mid].t<t) lo=mid; else hi=mid; }
+    const d = Math.abs(data[lo].t-t) < Math.abs(data[hi].t-t) ? data[lo] : data[hi];
+    if(Math.abs(d.t-t) > 3*DAY){ hoverLine.setAttribute('opacity',0); hideTip(); return; }
+    hoverLine.setAttribute('x1', X(d.t));
+    hoverLine.setAttribute('x2', X(d.t));
     hoverLine.setAttribute('opacity', 1);
     showTip(e, `${d.date} — AQI ${d.aqi}`);
   });
@@ -590,7 +606,7 @@ function bucketFor(v){
   const svg = document.getElementById('scatterChart');
   const W=480,H=480,pad=44;
   const data = DATA.scatter;
-  const maxV = Math.max(...data.map(d=>Math.max(d.actual,d.predicted)))*1.03;
+  const maxV = 500;  // the AQI scale tops out at 500
 
   [0,0.25,0.5,0.75,1].forEach(f=>{
     const y = pad + (H-2*pad)*(1-f);
@@ -611,14 +627,14 @@ function bucketFor(v){
     svg.appendChild(c);
   });
 
-  svg.appendChild(Object.assign(el('text',{x:W/2,y:H-6,'text-anchor':'middle',class:'axis-label'}),{textContent:'actual AQI (1h later)'}));
+  svg.appendChild(Object.assign(el('text',{x:W/2,y:H-6,'text-anchor':'middle',class:'axis-label'}),{textContent:'actual AQI (24h later)'}));
   svg.appendChild(Object.assign(el('text',{x:10,y:H/2,'text-anchor':'middle',class:'axis-label',transform:`rotate(-90 10 ${H/2})`}),{textContent:'forecast AQI'}));
 })();
 
 // ---- feature importance ----
 (function(){
   const svg = document.getElementById('importanceChart');
-  const W=460,H=480,padL=118,padR=44,padT=10,padB=10;
+  const W=460,H=480,padL=196,padR=30,padT=10,padB=10;
   const data = DATA.feature_importance.slice(0,12).reverse();
   const maxV = Math.max(...data.map(d=>d.importance))*1.1;
   const bh = (H-padT-padB)/data.length;
@@ -628,7 +644,7 @@ function bucketFor(v){
     const w = (d.importance/maxV)*(W-padL-padR);
     svg.appendChild(Object.assign(el('text',{x:padL-8,y:y+bh/2+4,'text-anchor':'end',class:'axis-label'}),{textContent:d.feature}));
     const rect = el('rect',{x:padL,y:y+bh*0.22,width:Math.max(w,2),height:bh*0.56,fill:'var(--poor)',rx:2,opacity:0.9});
-    rect.addEventListener('mousemove', e=>showTip(e, `${d.feature}: ${d.importance.toFixed(1)} AQI points`));
+    rect.addEventListener('mousemove', e=>showTip(e, `${d.feature}: ${(d.importance*100).toFixed(1)}%`));
     rect.addEventListener('mouseleave', hideTip);
     svg.appendChild(rect);
   });

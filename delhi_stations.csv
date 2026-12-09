@@ -1,0 +1,38 @@
+site,name,openaq_ids,cpcb_2022,cpcb_2023_2025,latitude,longitude
+rk_puram,R K Puram,17 7044,True,True,28.5648,77.1744
+punjabi_bagh,Punjabi Bagh,50 6357,True,True,28.6683,77.1167
+anand_vihar,Anand Vihar,235 5509 10487,True,True,28.6508,77.3152
+ito,ITO,5613 10489,True,True,28.63169,77.24944
+pusa_imd,Pusa (IMD),5404,True,True,28.63964,77.14626
+burari,Burari Crossing,5541,True,False,28.72565,77.20116
+aya_nagar,Aya Nagar,5570,True,False,28.47069,77.10994
+north_campus,"North Campus, DU",5610,True,False,28.65738,77.15854
+nsit_dwarka,NSIT Dwarka,5622,True,False,28.60909,77.03254
+dtu,DTU,5626,True,False,28.75005,77.11126
+crri_mathura_rd,CRRI Mathura Road,5627,True,False,28.5512,77.27357
+shadipur,Shadipur,5630,True,False,28.65148,77.14731
+lodhi_rd_imd,Lodhi Road (IMD),5634,True,True,28.59182,77.22731
+lodhi_rd_iitm,Lodhi Road (IITM),11607,True,False,28.58833,77.22167
+chandni_chowk,Chandni Chowk,11603,True,False,28.65676,77.22723
+mandir_marg,Mandir Marg,6358,True,False,28.63643,77.20107
+dhyan_chand_stadium,Major Dhyan Chand National Stadium,6929,True,False,28.61128,77.23774
+dwarka_sec8,Dwarka Sector 8,6931,True,True,28.57103,77.0719
+karni_singh_range,Dr. Karni Singh Shooting Range,6934,True,False,28.49857,77.26484
+jln_stadium,Jawaharlal Nehru Stadium,6957,True,False,28.58028,77.23383
+patparganj,Patparganj,6960,True,False,28.62376,77.28721
+jahangirpuri,Jahangirpuri,8235,True,True,28.73282,77.17063
+okhla,Okhla Phase-2,8239,True,True,28.53078,77.27126
+nehru_nagar,Nehru Nagar,8365,True,False,28.56789,77.25051
+bawana,Bawana,8472,True,False,28.7762,77.05107
+sonia_vihar,Sonia Vihar,8475,True,False,28.71051,77.24949
+rohini,Rohini,10831,True,False,28.73253,77.11992
+ihbas,"IHBAS, Dilshad Garden",6359,True,False,28.68117,77.30252
+alipur,Alipur,6932,True,False,28.81533,77.15301
+vivek_vihar,Vivek Vihar,6938,True,False,28.67234,77.31526
+wazirpur,Wazirpur,8915,True,False,28.69979,77.16545
+ashok_vihar,Ashok Vihar,8917,True,False,28.69538,77.18166
+aurobindo_marg,Sri Aurobindo Marg,10484,True,False,28.53135,77.19016
+mundka,Mundka,10486,True,False,28.68468,77.07657
+narela,Narela,10485,True,True,28.82284,77.10198
+najafgarh,Najafgarh,10488,True,True,28.57017,76.93376
+pusa_dpcc,Pusa (DPCC),6356,True,True,28.63964,77.14626
