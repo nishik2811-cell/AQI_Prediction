@@ -28,6 +28,7 @@ from aqi_utils import (
     aqi_band,
     get_pm10_subindex,
     get_pm25_subindex,
+    load_weather,
 )
 
 # ============================================================
@@ -36,6 +37,7 @@ from aqi_utils import (
 STATION_HOURLY_FILE = "delhi_stations_hourly.csv.gz"
 STATIONS_FILE = "delhi_stations.csv"
 WEATHER_FILE = "delhi_weather.csv"
+WEATHER_FORECAST_FILE = "delhi_weather_forecast.csv"  # from `python download_data.py live`
 FIRES_FILE = "delhi_fires.csv"
 CITY_FILE = "delhi_aqi_final.csv"
 MODEL_FILE = "aqi_forecast_model.joblib"
@@ -52,7 +54,8 @@ MAX_GAP_FILL = 3  # interpolate across gaps of up to 3 hours only
 # Forecast the AQI this many hours ahead. CPCB's AQI is a 24-hour average,
 # so it moves slowly: 1h ahead is nearly trivial, 24h (next day) is the
 # forecast that matters.
-FORECAST_HORIZON = 24
+FORECAST_HORIZON = 24  # the main (next-day) forecast: charts, importance, monthly table
+FORECAST_HORIZONS = (24, 48, 72)  # also trained and tested: 2 and 3 days ahead
 
 # Use the weather expected over the forecast window (ERA5 via Open-Meteo,
 # incl. boundary-layer height) and crop fires over the last 24 hours.
@@ -237,86 +240,149 @@ hourly_index = np.fmax(
 )
 
 # ============================================================
-# STEP 8 — OFFICIAL AQI + FORECAST MODEL
+# STEP 8 — OFFICIAL AQI + FORECAST MODELS (1, 2 AND 3 DAYS AHEAD)
 # ============================================================
 # Official CPCB AQI: from 24-hour average PM2.5 / PM10, capped at 500.
-df = add_aqi_now(df, FORECAST_HORIZON)
-df["aqi_lag48"] = df["aqi_now"].shift(48)
-df["aqi_lag168"] = df["aqi_now"].shift(168)  # same hour last week
-aqi_history = df[["date", "aqi_now"]].assign(hourly_index=hourly_index).dropna()
+features_now = df  # everything known at hour t that does not depend on the horizon
+# ERA5 history, then the weather forecast for the hours after it (live use)
+weather = load_weather(WEATHER_FILE, WEATHER_FORECAST_FILE)
+aqi_history = (add_aqi_now(features_now, FORECAST_HORIZON)[["date", "aqi_now"]]
+               .assign(hourly_index=hourly_index).dropna())
 
-if USE_WEATHER_FORECAST:
-    df = add_target_window_weather(df, WEATHER_FILE, FORECAST_HORIZON)
-if USE_FIRES:
-    df = add_fire_features(df, FIRES_FILE)
-
-# ------------------------------------------------------------
-# FORECAST TARGET: AQI `FORECAST_HORIZON` hours AHEAD
-# ------------------------------------------------------------
-# Each row describes "now" (hour t); the target is the AQI at hour
-# t + FORECAST_HORIZON, which is not yet known at time t.
-target_col = f"aqi_t_plus_{FORECAST_HORIZON}h"
-df[target_col] = df["aqi_now"].shift(-FORECAST_HORIZON)
-# The same AQI's ingredients: average PM2.5 / PM10 of hours t+horizon-23 .. t+horizon.
-# Part of the model forecasts these and applies the CPCB formula.
-pm_target_cols = {p: f"{p}_avg_t_plus_{FORECAST_HORIZON}h" for p in POLLUTANTS}
-for pollutant, column in pm_target_cols.items():
-    df[column] = df[pollutant].rolling(24, min_periods=16).mean().shift(-FORECAST_HORIZON)
-
-# The newest hour with data has no target yet: it is what we forecast live.
-target_cols = [target_col, *pm_target_cols.values()]
-latest_row = df[df["aqi_now"].notna()].iloc[[-1]].drop(columns=target_cols)
-df = df.dropna().reset_index(drop=True)
-dates = df.pop("date")
-pm_targets = pd.DataFrame({p: df.pop(c) for p, c in pm_target_cols.items()})
-
-X = df.drop(columns=[target_col])
-y = df[target_col]
-print(f"\nFeatures: {X.shape[1]}  |  usable hours: {len(X):,}")
-
-# Chronological split (no shuffling) — the test set is a genuine block of
-# "future" rows the model has never seen, which matters because lag/rolling
-# features make neighboring rows look very similar.
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y, test_size=0.2, shuffle=False
-)
-test_dates = dates.iloc[len(X_train):]
-print(f"Train: {dates.iloc[0]:%Y-%m-%d} to {dates.iloc[len(X_train) - 1]:%Y-%m-%d}  |  "
-      f"test: {test_dates.iloc[0]:%Y-%m-%d} to {test_dates.iloc[-1]:%Y-%m-%d}")
-
-model = make_model()
-model.fit(X_train, y_train, pm_targets.iloc[:len(X_train)],
-          sample_weight=recency_weights(dates.iloc[:len(X_train)]))
-
-predictions = np.clip(model.predict(X_test), 0, 500)
-mae = mean_absolute_error(y_test, predictions)
-r2 = r2_score(y_test, predictions)
-
-# Persistence baseline: "AQI in N hours will equal AQI now".
-# A forecast is only useful if it beats this.
-baseline_mae = mean_absolute_error(y_test, X_test["aqi_now"])
-baseline_r2 = r2_score(y_test, X_test["aqi_now"])
-
-print(f"\nForecast horizon      : {FORECAST_HORIZON} hour(s) ahead")
-print(f"Weather / fires used  : {USE_WEATHER_FORECAST} / {USE_FIRES}")
-print(f"Target Variable Used  : {target_col}")
-print(f"Train / test rows     : {len(X_train)} / {len(X_test)}")
-print(f"Model    MAE / R2     : {mae:.2f} / {r2:.3f}")
-print(f"Baseline MAE / R2     : {baseline_mae:.2f} / {baseline_r2:.3f}  (AQI stays the same)")
-print(f"MAE improvement       : {100 * (1 - mae / baseline_mae):.1f}% better than baseline")
-
-# How often the forecast lands in the right CPCB category (Good, Poor, ...).
 band_names = [name for _, name in AQI_BANDS]
 band_index = lambda values: np.array([band_names.index(aqi_band(v)) for v in values])
-actual_bands = band_index(y_test)
-forecast_bands = band_index(predictions)
-baseline_bands = band_index(X_test["aqi_now"])
-category_accuracy = (forecast_bands == actual_bands).mean()
-category_within_one = (abs(forecast_bands - actual_bands) <= 1).mean()
-baseline_category_accuracy = (baseline_bands == actual_bands).mean()
-print(f"Right AQI category    : {100 * category_accuracy:.1f}% of hours "
-      f"(baseline {100 * baseline_category_accuracy:.1f}%), "
-      f"within one category: {100 * category_within_one:.1f}%")
+
+
+weather_columns = {}  # horizon -> the weather-forecast inputs
+
+
+def forecast_dataset(horizon):
+    """Inputs and targets for forecasting the AQI `horizon` hours ahead."""
+    d = add_aqi_now(features_now, horizon)
+    d["aqi_lag48"] = d["aqi_now"].shift(48)
+    d["aqi_lag168"] = d["aqi_now"].shift(168)  # same hour last week
+    if horizon > 24:
+        # 2-3 days ahead, the slower history helps too (lowered the
+        # cross-validation error at both 48h and 72h): the last 3 and 7 days.
+        for col in POLLUTANTS:
+            d[f"{col}_rolling72"] = d[col].shift(1).rolling(72, min_periods=48).mean()
+            d[f"{col}_rolling168"] = d[col].shift(1).rolling(168, min_periods=96).mean()
+        d["aqi_lag72"] = d["aqi_now"].shift(72)
+    before = set(d.columns)
+    if USE_WEATHER_FORECAST:
+        d = add_target_window_weather(d, weather, horizon)
+    weather_columns[horizon] = [c for c in d.columns if c not in before]
+    if USE_FIRES:
+        d = add_fire_features(d, FIRES_FILE)
+
+    # Each row describes "now" (hour t); the target is the AQI at hour
+    # t + horizon, which is not yet known at time t ...
+    target = f"aqi_t_plus_{horizon}h"
+    d[target] = d["aqi_now"].shift(-horizon)
+    # ... and its ingredients: average PM2.5 / PM10 of hours t+horizon-23 .. t+horizon.
+    # Part of the model forecasts these and applies the CPCB formula.
+    pm_cols = {p: f"{p}_avg_t_plus_{horizon}h" for p in POLLUTANTS}
+    for pollutant, column in pm_cols.items():
+        d[column] = d[pollutant].rolling(24, min_periods=16).mean().shift(-horizon)
+
+    # The newest hour with data has no target yet: it is what we forecast live.
+    latest = d[d["aqi_now"].notna()].iloc[[-1]].drop(columns=[target, *pm_cols.values()])
+    d = d.dropna().reset_index(drop=True)
+    row_dates = d.pop("date")
+    pm = pd.DataFrame({p: d.pop(c) for p, c in pm_cols.items()})
+    return d.drop(columns=[target]), d[target], pm, row_dates, latest
+
+
+def train_and_test(horizon):
+    """Train on the first 80% of hours, test on the last 20%, then retrain on
+    everything for live use. Returns the scores and the pieces for the charts."""
+    X, y, pm, row_dates, latest = forecast_dataset(horizon)
+    # Chronological split (no shuffling) — the test set is a genuine block of
+    # "future" rows the model has never seen, which matters because lag/rolling
+    # features make neighboring rows look very similar.
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, shuffle=False)
+    n = len(X_train)
+    model = make_model()
+    model.fit(X_train, y_train, pm.iloc[:n], sample_weight=recency_weights(row_dates.iloc[:n]))
+    predictions = np.clip(model.predict(X_test), 0, 500)
+
+    # Persistence baseline: "AQI in N hours will equal AQI now".
+    # A forecast is only useful if it beats this.
+    r = dict(
+        horizon=horizon, X=X, X_train=X_train, X_test=X_test, y_test=y_test, model=model,
+        predictions=predictions, dates=row_dates, test_dates=row_dates.iloc[n:],
+        mae=mean_absolute_error(y_test, predictions), r2=r2_score(y_test, predictions),
+        baseline_mae=mean_absolute_error(y_test, X_test["aqi_now"]),
+        baseline_r2=r2_score(y_test, X_test["aqi_now"]),
+    )
+    # How often the forecast lands in the right CPCB category (Good, Poor, ...).
+    actual_bands = band_index(y_test)
+    forecast_bands = band_index(predictions)
+    r["category_accuracy"] = (forecast_bands == actual_bands).mean()
+    r["category_within_one"] = (abs(forecast_bands - actual_bands) <= 1).mean()
+    r["baseline_category_accuracy"] = (band_index(X_test["aqi_now"]) == actual_bands).mean()
+
+    print(f"\n--- {horizon} hours ahead ---")
+    print(f"Features: {X.shape[1]}  |  usable hours: {len(X):,}")
+    print(f"Train: {row_dates.iloc[0]:%Y-%m-%d} to {row_dates.iloc[n - 1]:%Y-%m-%d}  |  "
+          f"test: {r['test_dates'].iloc[0]:%Y-%m-%d} to {r['test_dates'].iloc[-1]:%Y-%m-%d}")
+    print(f"Weather / fires used  : {USE_WEATHER_FORECAST} / {USE_FIRES}")
+    print(f"Train / test rows     : {n} / {len(X_test)}")
+    print(f"Model    MAE / R2     : {r['mae']:.2f} / {r['r2']:.3f}")
+    print(f"Baseline MAE / R2     : {r['baseline_mae']:.2f} / {r['baseline_r2']:.3f}  (AQI stays the same)")
+    print(f"MAE improvement       : {100 * (1 - r['mae'] / r['baseline_mae']):.1f}% better than baseline")
+    print(f"Right AQI category    : {100 * r['category_accuracy']:.1f}% of hours "
+          f"(baseline {100 * r['baseline_category_accuracy']:.1f}%), "
+          f"within one category: {100 * r['category_within_one']:.1f}%")
+
+    # The scores above come from the 80/20 split. For live use, retrain on
+    # every hour we have, so the model has seen the most recent behaviour.
+    r["final_model"] = make_model().fit(X, y, pm, sample_weight=recency_weights(row_dates))
+    latest_features = latest[list(X.columns)]
+    target_time_ist = latest["date"].iloc[0] + pd.Timedelta(hours=horizon) + IST_OFFSET
+    missing = [c for c in latest_features.columns if latest_features[c].isna().any()]
+    if any(c in weather_columns[horizon] for c in missing):
+        r["latest_forecast"] = None
+        print("Latest forecast       : skipped (weather for the forecast window is missing: "
+              "run `python download_data.py live`)")
+    else:
+        # Other gaps (e.g. a station outage 3 days ago) the trees can work around.
+        r["latest_forecast"] = float(np.clip(r["final_model"].predict(latest_features)[0], 0, 500))
+        print(f"Latest forecast       : AQI {r['latest_forecast']:.0f} ({aqi_band(r['latest_forecast'])}) "
+              f"for {target_time_ist:%Y-%m-%d %H:%M} IST"
+              + (f"  (missing inputs: {', '.join(missing)})" if missing else ""))
+    r["latest_target_time_ist"] = f"{target_time_ist:%Y-%m-%d %H:%M}"
+    r["latest_time_ist"] = f"{latest['date'].iloc[0] + IST_OFFSET:%Y-%m-%d %H:%M}"
+    r["latest_aqi_now"] = float(latest["aqi_now"].iloc[0])
+    return r
+
+
+results = {h: train_and_test(h) for h in FORECAST_HORIZONS}
+
+# ------------------------------------------------------------
+# SAVE THE MODELS FOR LIVE FORECASTS
+# ------------------------------------------------------------
+joblib.dump(
+    {
+        "models": {h: {"model": r["final_model"], "features": list(r["X"].columns)}
+                   for h, r in results.items()},
+        "use_weather_forecast": USE_WEATHER_FORECAST,
+        "use_fires": USE_FIRES,
+        "recent_half_life_years": RECENT_HALF_LIFE_YEARS,
+    },
+    MODEL_FILE,
+)
+print(f"\nModels saved → {MODEL_FILE} (horizons {', '.join(f'{h}h' for h in results)})")
+
+# The charts, importance and monthly table below are for the next-day forecast.
+main = results[FORECAST_HORIZON]
+X, X_test, y_test, model = main["X"], main["X_test"], main["y_test"], main["model"]
+predictions, test_dates, dates = main["predictions"], main["test_dates"], main["dates"]
+mae, r2, baseline_mae, baseline_r2 = main["mae"], main["r2"], main["baseline_mae"], main["baseline_r2"]
+category_accuracy = main["category_accuracy"]
+category_within_one = main["category_within_one"]
+baseline_category_accuracy = main["baseline_category_accuracy"]
+target_col = f"aqi_t_plus_{FORECAST_HORIZON}h"
 
 # Error by month of the test period (forecast month = the hour forecast, in UTC).
 by_month = pd.DataFrame({
@@ -325,7 +391,7 @@ by_month = pd.DataFrame({
     "no_change": np.abs(X_test["aqi_now"].values - y_test.values),
     "bias": predictions - y_test.values,
 }).groupby("month").mean().round(1)
-print("\nTest error by month (AQI points; bias > 0 = forecast too high):")
+print(f"\nNext-day test error by month (AQI points; bias > 0 = forecast too high):")
 print(by_month.to_string())
 
 # Which inputs matter: how much worse the test error gets when each one
@@ -337,38 +403,6 @@ perm = permutation_importance(
 importance_df = pd.DataFrame(
     {"Feature": X.columns, "Importance": perm.importances_mean.clip(min=0)}
 )
-
-# ------------------------------------------------------------
-# SAVE A MODEL FOR LIVE FORECASTS
-# ------------------------------------------------------------
-# The scores above come from the 80/20 split. For live use, retrain on
-# every hour we have, so the model has seen the most recent behaviour.
-final_model = make_model()
-final_model.fit(X, y, pm_targets, sample_weight=recency_weights(dates))
-joblib.dump(
-    {
-        "model": final_model,
-        "features": list(X.columns),
-        "horizon_hours": FORECAST_HORIZON,
-        "use_weather_forecast": USE_WEATHER_FORECAST,
-        "use_fires": USE_FIRES,
-        "recent_half_life_years": RECENT_HALF_LIFE_YEARS,
-    },
-    MODEL_FILE,
-)
-print(f"Model saved → {MODEL_FILE}")
-
-latest_time = latest_row["date"].iloc[0]
-latest_features = latest_row[list(X.columns)]
-if latest_features.isna().any(axis=None):
-    print("Latest forecast       : skipped (weather for the forecast window is missing)")
-else:
-    latest_forecast = float(np.clip(final_model.predict(latest_features)[0], 0, 500))
-    target_time_ist = latest_time + pd.Timedelta(hours=FORECAST_HORIZON) + IST_OFFSET
-    print(
-        f"Latest forecast       : AQI {latest_forecast:.0f} ({aqi_band(latest_forecast)}) "
-        f"for {target_time_ist:%Y-%m-%d %H:%M} IST"
-    )
 
 # --- Feature importance plot ---
 top15 = importance_df.sort_values(by="Importance", ascending=True).tail(15)
@@ -447,8 +481,38 @@ dashboard = {
     "category_accuracy": round(float(category_accuracy), 3),
     "category_within_one": round(float(category_within_one), 3),
     "baseline_category_accuracy": round(float(baseline_category_accuracy), 3),
-    "n_train": len(X_train),
+    "n_train": len(main["X_train"]),
     "n_test": len(X_test),
+    # 1, 2 and 3 days ahead, each tested the same way
+    "horizons": [
+        {
+            "hours": h,
+            "mae": round(r["mae"], 2),
+            "r2": round(r["r2"], 3),
+            "baseline_mae": round(r["baseline_mae"], 2),
+            "category_accuracy": round(float(r["category_accuracy"]), 3),
+            "baseline_category_accuracy": round(float(r["baseline_category_accuracy"]), 3),
+            "category_within_one": round(float(r["category_within_one"]), 3),
+        }
+        for h, r in results.items()
+    ],
+    # live forecasts from the newest hour (null where the weather forecast
+    # for that window is missing: run `python download_data.py live` first)
+    "live": {
+        "data_until_ist": main["latest_time_ist"],
+        "aqi_now": round(main["latest_aqi_now"]),
+        "band_now": aqi_band(main["latest_aqi_now"]),
+        "forecasts": [
+            {
+                "hours": h,
+                "target_time_ist": r["latest_target_time_ist"],
+                "aqi": None if r["latest_forecast"] is None else round(r["latest_forecast"]),
+                "band": None if r["latest_forecast"] is None else aqi_band(r["latest_forecast"]),
+                "typical_error": round(r["mae"]),
+            }
+            for h, r in results.items()
+        ],
+    },
     "train_start": f"{dates.iloc[0]:%Y-%m-%d}",
     "test_start": f"{test_dates.iloc[0]:%Y-%m-%d}",
     "test_end": f"{test_dates.iloc[-1]:%Y-%m-%d}",

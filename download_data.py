@@ -5,6 +5,7 @@ Download the raw data used by main_changes.py.
     python download_data.py stations   # PM2.5 / PM10 from Delhi's monitoring stations
     python download_data.py weather    # hourly weather
     python download_data.py fires      # crop-fire detections (needs a free NASA key, ~25 min)
+    python download_data.py live       # top up to this hour + 3-day weather forecast (~3 min)
 
 Sources
 - Stations: CPCB / DPCC / IMD / IITM monitoring stations, from the OpenAQ
@@ -15,6 +16,11 @@ Sources
   Vonter/india-cpcb-aqi for 2022 (ODbL) and Riyan-Aggarwal/delhi_pollution_level
   for 2023-2025. Where sources share an hour, OpenAQ is kept.
 - Weather: ERA5 reanalysis via the Open-Meteo archive API (CC BY 4.0).
+- Live use (`live`): the archives above run a few days behind, so this adds
+  the latest station hours from the OpenAQ API (free key from
+  https://explore.openaq.org/register, then  export OPENAQ_API_KEY=your_key),
+  the last 10 days of NASA FIRMS fires, and the Open-Meteo weather forecast
+  for the next 4 days (no key).
 - Fires: NASA FIRMS, MODIS (Terra + Aqua) active fires over Punjab, Haryana
   and Delhi. Get a free MAP_KEY at https://firms.modaps.eosdis.nasa.gov/api/map_key/
   and set it first:  export FIRMS_MAP_KEY=your_key
@@ -42,6 +48,8 @@ STATIONS_FILE = "delhi_stations.csv"
 STATION_HOURLY_FILE = "delhi_stations_hourly.csv.gz"
 WEATHER_FILE = "delhi_weather.csv"
 FIRES_FILE = "delhi_fires.csv"
+WEATHER_FORECAST_FILE = "delhi_weather_forecast.csv"
+OPENAQ_API = "https://api.openaq.org/v3"
 
 # site -> (name, OpenAQ location ids). Some sites were listed under a second
 # id for a few years; their readings are merged into one site.
@@ -139,12 +147,16 @@ DELHI = dict(latitude=28.61, longitude=77.21)
 FIRE_BOX = "73.5,27.5,78,32.5"  # west,south,east,north: Punjab, Haryana, Delhi
 
 
-def get(url, tries=5):
+def get(url, tries=5, headers=None):
     for attempt in range(tries):
         try:
-            with urllib.request.urlopen(url, timeout=90) as response:
+            request = urllib.request.Request(url, headers=headers or {})
+            with urllib.request.urlopen(request, timeout=90) as response:
                 return response.read()
         except urllib.error.HTTPError as error:
+            if error.code == 429 and attempt < tries - 1:  # rate limit: wait it out
+                time.sleep(int(error.headers.get("x-ratelimit-reset") or 30) + 1)
+                continue
             if error.code < 500 or attempt == tries - 1:
                 raise  # 4xx: retrying the same request won't help
             time.sleep(3 * (attempt + 1))
@@ -300,8 +312,7 @@ def download_stations():
 # Weather (ERA5 via Open-Meteo)
 # ------------------------------------------------------------
 def download_weather():
-    variables = ("temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,"
-                 "precipitation,surface_pressure,cloud_cover,shortwave_radiation,boundary_layer_height")
+    variables = WEATHER_VARIABLES
     last_day = dt.date.today() - dt.timedelta(days=6)  # ERA5 runs ~5 days behind
     parts = []
     for year in range(START_YEAR, last_day.year + 1):
@@ -311,8 +322,18 @@ def download_weather():
                                          "hourly": variables, "timezone": "GMT"}))
         parts.append(pd.DataFrame(json.loads(get(url))["hourly"]))
         time.sleep(1)
-    w = pd.concat(parts)
-    weather = pd.DataFrame({
+    weather = weather_table(pd.concat(parts))
+    weather.to_csv(WEATHER_FILE, index=False)
+    print(f"Saved → {WEATHER_FILE} ({len(weather)} hours)")
+
+
+WEATHER_VARIABLES = ("temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,"
+                     "precipitation,surface_pressure,cloud_cover,shortwave_radiation,boundary_layer_height")
+
+
+def weather_table(w):
+    """Open-Meteo hourly response -> this project's weather columns."""
+    return pd.DataFrame({
         "date": pd.to_datetime(w["time"]),
         "temperature_c": w["temperature_2m"],
         "humidity_pct": w["relative_humidity_2m"],
@@ -324,17 +345,14 @@ def download_weather():
         "solar_wm2": w["shortwave_radiation"],
         "boundary_layer_m": w["boundary_layer_height"],
     }).dropna(subset=["temperature_c"])
-    weather.to_csv(WEATHER_FILE, index=False)
-    print(f"Saved → {WEATHER_FILE} ({len(weather)} hours)")
 
 
 # ------------------------------------------------------------
 # Crop fires (NASA FIRMS, MODIS)
 # ------------------------------------------------------------
 def download_fires():
-    key = os.environ.get("FIRMS_MAP_KEY")
+    key = firms_key()
     if not key:
-        print("Skipping fires: set FIRMS_MAP_KEY first (free key from NASA FIRMS).")
         return
     api = "https://firms.modaps.eosdis.nasa.gov/api"
     status = get(f"https://firms.modaps.eosdis.nasa.gov/mapserver/mapkey_status/?MAP_KEY={key}").decode()
@@ -367,15 +385,118 @@ def download_fires():
     # over this area uses several, so this takes a while (about 20-30 min).
     with cf.ThreadPoolExecutor(2) as pool:
         fires = pd.concat(pool.map(five_days, days))
+    hourly = fire_hours(fires)
+    hourly.to_csv(FIRES_FILE)
+    print(f"Saved → {FIRES_FILE} ({int(hourly['fire_count'].sum())} fire detections)")
+
+
+def firms_key():
+    key = os.environ.get("FIRMS_MAP_KEY")
+    if not key:
+        print("Skipping fires: set FIRMS_MAP_KEY first (free key from NASA FIRMS).")
+    return key
+
+
+def fire_hours(fires):
+    """FIRMS detections -> hourly count and total fire radiative power."""
     fires = fires.drop_duplicates(subset=["latitude", "longitude", "acq_date", "acq_time", "satellite"])
     # keep vegetation fires ("type" is only in the archive) with confidence >= 30%
     if "type" in fires:
         fires = fires[fires["type"].fillna(0) == 0]
-    fires = fires[pd.to_numeric(fires["confidence"], errors="coerce") >= 30]
+    fires = fires[pd.to_numeric(fires["confidence"], errors="coerce") >= 30].copy()
     fires["date"] = pd.to_datetime(fires["acq_date"]) + pd.to_timedelta(fires["acq_time"] // 100, unit="h")
-    hourly = fires.groupby("date").agg(fire_count=("frp", "size"), fire_frp_mw=("frp", "sum")).round(1)
-    hourly.to_csv(FIRES_FILE)
-    print(f"Saved → {FIRES_FILE} ({len(fires)} fire detections)")
+    return fires.groupby("date").agg(fire_count=("frp", "size"), fire_frp_mw=("frp", "sum")).round(1)
+
+
+# ------------------------------------------------------------
+# Live use: top the archives up to the current hour
+# ------------------------------------------------------------
+def download_weather_forecast():
+    """Open-Meteo forecast: the last 14 days and the next 4 (same variables
+    and units as the ERA5 history; on past hours the two agree)."""
+    url = ("https://api.open-meteo.com/v1/forecast?"
+           + urllib.parse.urlencode({**DELHI, "hourly": WEATHER_VARIABLES, "timezone": "GMT",
+                                     "past_days": 14, "forecast_days": 4}))
+    weather = weather_table(pd.DataFrame(json.loads(get(url))["hourly"]))
+    weather.to_csv(WEATHER_FORECAST_FILE, index=False)
+    print(f"Saved → {WEATHER_FORECAST_FILE} ({weather['date'].min():%Y-%m-%d} to "
+          f"{weather['date'].max():%Y-%m-%d %H:%M} UTC)")
+
+
+def update_stations_recent():
+    """Add the hours since the OpenAQ archive's last day from the OpenAQ API.
+    Raw 15-minute readings are averaged into hours exactly as in
+    download_stations, so the values match the archive's (checked: identical
+    on the hours both have). The API's values replace the last two days, so
+    an hour that was still filling up last time gets completed."""
+    key = os.environ.get("OPENAQ_API_KEY")
+    if not key:
+        print("Skipping recent station hours: set OPENAQ_API_KEY first (free key from OpenAQ).")
+        return
+    headers = {"X-API-Key": key}
+    api = lambda path: json.loads(get(f"{OPENAQ_API}/{path}", headers=headers))
+    table = pd.read_csv(STATION_HOURLY_FILE, parse_dates=["date"]).set_index("date")
+    start = table.dropna(how="all").index.max() - pd.Timedelta(days=2)
+    start_text = f"{start:%Y-%m-%dT%H:%M:%SZ}"
+    columns = {}
+    for site, (name, ids) in SITES.items():
+        readings = {}
+        for location_id in ids:
+            for sensor in api(f"locations/{location_id}/sensors")["results"]:
+                parameter = sensor["parameter"]["name"]
+                last = (sensor.get("datetimeLast") or {}).get("utc")
+                if parameter not in ("pm25", "pm10") or not last or last < start_text:
+                    continue
+                page = 1
+                while True:
+                    answer = api(f"sensors/{sensor['id']}/measurements?datetime_from={start_text}"
+                                 f"&limit=1000&page={page}")
+                    for m in answer["results"]:
+                        readings.setdefault(parameter, []).append(
+                            (m["period"]["datetimeTo"]["utc"], m["value"]))
+                    if len(answer["results"]) < 1000:
+                        break
+                    page += 1
+        for parameter, column in (("pm25", "pm2_5"), ("pm10", "pm10")):
+            if parameter in readings:
+                r = pd.DataFrame(readings[parameter], columns=["time", "value"])
+                r = r[r["value"] >= 0]  # OpenAQ marks missing readings with negative values
+                time_utc = pd.to_datetime(r["time"], utc=True).dt.tz_convert(None)
+                columns[f"{site}_{column}"] = r.groupby(time_utc.dt.ceil("h"))["value"].mean().round(1)
+    recent = pd.DataFrame(columns)
+    added = recent.index.difference(table.index)
+    table = recent.combine_first(table).sort_index()
+    table.index.name = "date"
+    table.to_csv(STATION_HOURLY_FILE, compression={"method": "gzip", "mtime": 0})
+    print(f"Saved → {STATION_HOURLY_FILE} (+{len(added)} new hours, up to {table.index.max():%Y-%m-%d %H:%M} UTC)")
+
+
+def update_fires_recent():
+    """Replace the last 10 days of the fire file with FIRMS near-real-time data."""
+    key = firms_key()
+    if not key:
+        return
+    api = "https://firms.modaps.eosdis.nasa.gov/api"
+    today = dt.date.today()
+    parts = []
+    for first_day in (today - dt.timedelta(days=9), today - dt.timedelta(days=4)):
+        text = get(f"{api}/area/csv/{key}/MODIS_NRT/{FIRE_BOX}/5/{first_day}").decode()
+        if not text.startswith("latitude"):
+            print(f"Skipping fires: FIRMS answered {text[:80]}")
+            return
+        parts.append(pd.read_csv(io.StringIO(text)))
+    recent = fire_hours(pd.concat(parts))
+    fires = pd.read_csv(FIRES_FILE, parse_dates=["date"]).set_index("date")
+    since = pd.Timestamp(today - dt.timedelta(days=9))
+    fires = pd.concat([fires[fires.index < since], recent]).sort_index()
+    fires.to_csv(FIRES_FILE)
+    print(f"Saved → {FIRES_FILE} (last 10 days from FIRMS near-real-time)")
+
+
+def download_live():
+    update_stations_recent()
+    update_fires_recent()
+    download_weather_forecast()
 
 
 if __name__ == "__main__":
@@ -386,3 +507,5 @@ if __name__ == "__main__":
         download_weather()
     if what in ("fires", "all"):
         download_fires()
+    if what == "live":
+        download_live()

@@ -146,6 +146,16 @@ h2{
 }
 .card .cnum{font-family:var(--font-mono);font-size:22px;font-weight:600;}
 .card .clbl{margin-top:6px;font-size:12.5px;color:var(--text-dim);}
+.live{margin-top:36px;}
+.live-head{font-family:var(--font-mono);font-size:12.5px;color:var(--text-dim);margin-bottom:12px;}
+.live-row{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;}
+.live-card{border:1px solid var(--line);border-left:4px solid var(--c);border-radius:10px;padding:14px 16px;background:rgba(255,255,255,0.02);}
+.live-card .when{font-size:12.5px;color:var(--text-dim);}
+.live-card .val{font-family:var(--font-mono);font-size:28px;font-weight:600;color:var(--c);margin-top:4px;}
+.live-card .val small{font-size:13px;color:var(--text-dim);font-weight:400;margin-left:6px;}
+.live-card .band{font-size:13px;margin-top:2px;}
+.live-note{margin-top:10px;font-size:12px;color:var(--text-dim);}
+@media (max-width:760px){.live-row{grid-template-columns:repeat(2,1fr);}}
 
 .panel{
   background:var(--bg-panel);border:1px solid var(--line);border-radius:12px;padding:28px;
@@ -219,6 +229,12 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
       <div class="hero-stat"><div class="num" id="statMAE">–</div><div class="lbl">Forecast error (AQI pts)</div></div>
       <div class="hero-stat"><div class="num" id="statRows">–</div><div class="lbl">Hours of citywide data</div></div>
       <div class="hero-stat"><div class="num" id="statFeat">–</div><div class="lbl">Monitoring stations</div></div>
+    </div>
+
+    <div class="live reveal" id="live" hidden>
+      <div class="live-head">Forecast from the latest data · <span id="liveTime">–</span> IST</div>
+      <div class="live-row" id="liveRow"></div>
+      <div class="live-note">± is the model's average error on the test hours. Run <code>python download_data.py live</code> and then the pipeline to refresh.</div>
     </div>
   </div>
 </header>
@@ -351,8 +367,23 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
     <div class="grid-cards reveal" style="margin-top:20px;">
       <div class="card"><div class="cnum" id="m1">–</div><div class="clbl">R² score (1.0 = perfect)</div></div>
       <div class="card"><div class="cnum" id="m2">–</div><div class="clbl">Mean absolute error</div></div>
-      <div class="card"><div class="cnum" id="m3">–</div><div class="clbl">Error if you assume “no change”</div></div>
-      <div class="card"><div class="cnum" id="m4">–</div><div class="clbl">Smaller error than “no change”</div></div>
+      <div class="card"><div class="cnum" id="m3">–</div><div class="clbl">Error if you just guess “same as now”</div></div>
+      <div class="card"><div class="cnum" id="m4">–</div><div class="clbl">Smaller error than that guess</div></div>
+    </div>
+
+    <div class="panel reveal" style="margin-top:20px;">
+      <div class="chart-title">1, 2 and 3 days ahead</div>
+      <p style="color:var(--text-dim);font-size:14px;max-width:640px;margin:0 0 16px;">The same method, trained separately to forecast further ahead and tested on the same future hours. Errors grow with every extra day, but each forecast still beats guessing that the AQI will stay as it is now.</p>
+      <table id="horizonTable" style="width:100%;border-collapse:collapse;font-family:var(--font-mono);font-size:13px;color:var(--text);">
+        <thead><tr style="color:var(--text-dim);text-align:left;">
+          <th style="padding:8px 10px;border-bottom:1px solid var(--line);">Forecast</th>
+          <th style="padding:8px 10px;border-bottom:1px solid var(--line);">Average error</th>
+          <th style="padding:8px 10px;border-bottom:1px solid var(--line);">“Same as now” error</th>
+          <th style="padding:8px 10px;border-bottom:1px solid var(--line);">Smaller error</th>
+          <th style="padding:8px 10px;border-bottom:1px solid var(--line);">Right AQI category</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
     </div>
   </div>
 </section>
@@ -414,10 +445,34 @@ document.getElementById('m2').textContent = DATA.mae.toFixed(2) + ' pts';
 document.getElementById('m3').textContent = DATA.baseline_mae.toFixed(2) + ' pts';
 const gain = Math.round(100 * (1 - DATA.mae / DATA.baseline_mae)) + '%';
 document.getElementById('m4').textContent = gain;
+const dayName = h => h % 24 === 0 ? (h / 24 === 1 ? 'Tomorrow (24h)' : (h / 24) + ' days (' + h + 'h)') : h + 'h';
+document.querySelector('#horizonTable tbody').innerHTML = (DATA.horizons || []).map(r =>
+  '<tr>' + [dayName(r.hours), r.mae.toFixed(1) + ' pts', r.baseline_mae.toFixed(1) + ' pts',
+            Math.round(100 * (1 - r.mae / r.baseline_mae)) + '%',
+            Math.round(100 * r.category_accuracy) + '% (guess: ' + Math.round(100 * r.baseline_category_accuracy) + '%)']
+    .map(v => '<td style="padding:8px 10px;border-bottom:1px solid var(--line);">' + v + '</td>').join('') + '</tr>'
+).join('');
 const horizonText = DATA.horizon_hours === 1 ? 'one hour' : DATA.horizon_hours + ' hours';
 document.getElementById('heroHorizon').textContent = horizonText;
 document.getElementById('heroMAE').textContent = Math.round(DATA.mae);
 document.getElementById('heroGain').textContent = gain;
+
+// ---- live forecasts ----
+(function(){
+  const L = DATA.live;
+  if (!L || !L.forecasts.some(f => f.aqi !== null)) return;
+  const istLabel = t => { const d = new Date(t.replace(' ', 'T') + 'Z');
+    return d.toLocaleDateString('en-GB', {weekday:'short', day:'numeric', month:'short', timeZone:'UTC'}) + ', ' + t.slice(11, 16); };
+  const card = (when, aqi, band, err) => '<div class="live-card" style="--c:' + BUCKET_COLORS[band] + '">' +
+    '<div class="when">' + when + '</div><div class="val">' + aqi + (err ? '<small>± ' + err + '</small>' : '') + '</div>' +
+    '<div class="band">' + band + '</div></div>';
+  const names = {24:'Tomorrow', 48:'In 2 days', 72:'In 3 days'};
+  document.getElementById('liveTime').textContent = istLabel(L.data_until_ist);
+  document.getElementById('liveRow').innerHTML = card('Now (24h average)', L.aqi_now, L.band_now) +
+    L.forecasts.filter(f => f.aqi !== null).map(f =>
+      card((names[f.hours] || f.hours + 'h') + ' · ' + istLabel(f.target_time_ist), f.aqi, f.band, f.typical_error)).join('');
+  document.getElementById('live').hidden = false;
+})();
 
 // ---- bucket bar ----
 (function(){

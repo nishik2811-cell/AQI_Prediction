@@ -14,8 +14,10 @@ A machine-learning pipeline that **forecasts Delhi's official Air Quality Index 
 | `download_data.py` | Downloads all raw data again (stations, weather, fires). Not needed to run the pipeline: the data is included. |
 | `delhi_stations_hourly.csv.gz` | Raw hourly PM2.5 and PM10 from 37 Delhi monitoring stations, one column per station and pollutant (UTC). |
 | `delhi_stations.csv` | The stations: name, OpenAQ id(s), whether the CPCB 2022 and 2023–2025 files were used, location. |
+| `delhi_weather_forecast.csv` | Open-Meteo weather forecast (last 14 days, next 4), written by `python download_data.py live`. Used for the hours after `delhi_weather.csv` ends. |
 | `delhi_weather.csv` | Hourly Delhi weather (temperature, humidity, wind, rain, pressure, cloud cover, sunlight, boundary-layer height) from ERA5 via Open-Meteo. |
 | `delhi_fires.csv` | Hourly count and power of satellite fire detections over Punjab, Haryana and Delhi (NASA FIRMS, MODIS). |
+| `delhi_grap_stages.csv` | Dated GRAP stage changes (Oct 2022 – Nov 2026) with sources. Tested as an input, not used (see below). |
 | `delhi_aqi_final.csv` | Output: the cleaned citywide hourly PM2.5 / PM10 series (median across stations). |
 | `index.html` | Static dashboard presenting the pipeline stages, data patterns, and model performance. |
 | `images/` | Model charts and dashboard screenshots used in this README. |
@@ -33,8 +35,9 @@ A machine-learning pipeline that **forecasts Delhi's official Air Quality Index 
 8. **Official AQI** — CPCB method: sub-indices from the **24-hour average** PM2.5 and PM10 (at least 16 valid hours), the higher of the two, capped at **500**. AQI 1, 24, 48 hours and one week earlier are inputs too.
 9. **Forecast target** — the AQI 24 hours later. Inputs are what is known now plus the **weather expected over the next 24 hours** (averages over the whole day and over each half of it, the lowest mixing height and its hours of low mixing, and how the coming day differs from the last one) and **crop fires over the last 24 hours**.
 10. **Model training** — the average of three gradient-boosted tree forecasts (`AQIForecaster` in `aqi_utils.py`): one forecasts the AQI directly; the other two forecast **tomorrow's 24-hour average PM2.5 and PM10** (as the change from the last 24 hours' averages) and turn them into AQI with the CPCB formula — exactly how the real AQI is made. Trained on a chronological 80/20 split and compared with a "no change" baseline (AQI tomorrow = AQI now). Recent years get more weight (half-life 2 years), because Delhi's air has changed over the decade. The method, settings, inputs and weighting were chosen by 4-fold time-series cross-validation inside the training data, never the test set.
-11. **Live forecast** — retrains on all hours, saves the model to `aqi_forecast_model.joblib`, and prints the forecast for 24 hours after the newest reading (when the weather for that day is available).
-12. **Dashboard update** — writes everything the dashboard shows into `data.js`.
+11. **2 and 3 days ahead** — the same method is trained and tested separately for 48 and 72 hours ahead (see the results below).
+12. **Live forecast** — retrains every horizon on all hours, saves the models to `aqi_forecast_model.joblib`, and prints the forecasts for 1, 2 and 3 days after the newest reading (when the weather for those days is available).
+13. **Dashboard update** — writes everything the dashboard shows into `data.js`.
 
 Running the script also produces `feature_importance.png` (top 15 inputs) and `actual_vs_predicted.png` (forecast vs. actual AQI on the held-out set).
 
@@ -44,17 +47,29 @@ The model forecasts the AQI **24 hours ahead** and is tested on the most recent 
 
 | Metric | Value |
 |---|---|
-| MAE | 20.6 AQI points |
-| R² | 0.912 |
-| "No change" baseline MAE / R² | 29.4 / 0.846 |
+| MAE | 20.4 AQI points |
+| R² | 0.914 |
+| "No change" baseline MAE / R² | 29.2 / 0.848 |
 | Improvement over baseline | 30% smaller error |
-| Right AQI category (Good … Severe) | 77.0% of hours (baseline 65.3%) |
+| Right AQI category (Good … Severe) | 76.9% of hours (baseline 65.4%) |
 | Within one category | 99.3% of hours |
-| Train / test split | 46,605 / 11,652 hours |
+| Train / test split | 46,649 / 11,663 hours |
 
-The most important inputs (share of the total permutation importance) are the PM2.5 average over the last 24 hours (42%), the PM10 average over the last 24 hours (22%), the current AQI (11%), the current PM2.5 (3%) and the hours of low mixing expected over the next 24 hours (3%), when a low boundary layer traps smoke near the ground. The last-24-hour averages lead because the PM-average part of the model forecasts tomorrow's averages as a change from them.
+The most important inputs (share of the total permutation importance) are the PM2.5 average over the last 24 hours (44%), the PM10 average over the last 24 hours (21%), the current AQI (12%), how the coming day's temperature differs from the last 24 hours (3%), the current PM2.5 (3%) and the hours of low mixing expected over the next 24 hours (3%), when a low boundary layer traps smoke near the ground. The last-24-hour averages lead because the PM-average part of the model forecasts tomorrow's averages as a change from them.
 
-**About the weather inputs:** when training on history, the observed weather stands in for a weather forecast, so these scores are a best case. Real weather forecasts for the next 24 hours are usually close, but not perfect.
+### 1, 2 and 3 days ahead
+
+The same method, trained separately for each horizon and tested on the same period:
+
+| Forecast | MAE | "No change" MAE | Smaller error | Right AQI category (baseline) | Within one category |
+|---|---|---|---|---|---|
+| Tomorrow (24h) | 20.4 | 29.2 | 30% | 76.9% (65.4%) | 99.3% |
+| In 2 days (48h) | 25.2 | 37.7 | 33% | 71.9% (59.9%) | 99.0% |
+| In 3 days (72h) | 27.4 | 41.5 | 34% | 69.7% (54.9%) | 98.7% |
+
+For 2 and 3 days the model also gets each coming day's weather on its own (the target day in two halves) and the last 3 and 7 days' average PM2.5 and PM10 and the AQI 3 days ago. Each lowered the cross-validation error (48h: 34.42 → 34.37 → 33.98; 72h: 37.85 → 36.99 → 36.48).
+
+**About the weather inputs:** when training on history, the observed weather stands in for a weather forecast, so these scores are a best case. Real weather forecasts for the next 24 hours are usually close, but they get less accurate further ahead, so the 2- and 3-day scores are more optimistic than the next-day one.
 
 ### Why the data changed
 
@@ -102,6 +117,10 @@ Tried and not kept: the gap between the north-west stations and the city median 
 Crop-fire counts improve the error only slightly (about 1%): burning has dropped sharply since 2024, so recent seasons carry less smoke from Punjab and Haryana. The 72-hour and one-week fire totals and a smoke-toward-Delhi wind feature did not help in cross-validation. Earlier experiments on the old data also found no gain from predicting the change in AQI, a ventilation index, Extra Trees or Random Forest.
 
 The model beats "no change" in every full month of the test period except November 2026: forecasts there were about 29 points too high on average (error 43 vs 38 for "no change"), as the model expected the smoke of earlier Novembers. November 2025 was fine (32 vs 35). `main_changes.py` prints this month-by-month table.
+
+Why November 2026: it had the calmest weather of all eleven Novembers (wind 1.1 m/s against 1.6–2.4 before, mixing height 256 m, the lowest), plus more crop fires than 2025. In every earlier year that kind of weather meant heavy smoke, but the AQI stayed lower (309 on average, against 375–388 in 2024–2025), probably because of emission controls the model has no data on. Tree models cannot extrapolate beyond the weather they have seen. Retraining every month (what live use does) and correcting by the last week's known error were tested: together they lower that month's error from 43 to 38, only level with "no change", and barely change the rest, so they are not part of the pipeline.
+
+**GRAP emission controls.** Delhi's Graded Response Action Plan restricts construction, trucks and some vehicles in stages I–IV when the air gets bad. `delhi_grap_stages.csv` lists every change of stage from the revised plan's start in October 2022 to November 2026 (80 CAQM orders; the October–November 2026 ones from news reports). A change counts from the day after its order, so the model never sees a stage before it was known. As an input (the stage in force now, with or without the days since it last changed) it made no difference in cross-validation: next day 26.54 → 26.52–26.54, 3 days 36.67 → 36.67–36.71. The stages are switched on *because* the AQI is already high, so they mostly repeat what the current AQI says, and they exist for only 2½ of the ten training years. They are not used; the file stays for reference.
 
 ### Model charts
 
@@ -158,4 +177,17 @@ python download_data.py
 
 ### Forecasting live
 
-Run `python download_data.py stations` and `python download_data.py fires` for the newest readings, add the weather forecast for the next 24 hours to `delhi_weather.csv` (for example from a free weather-forecast API), and run `python main_changes.py`. The forecast is printed near the end of the output.
+The archives run a few days behind, so `download_data.py live` tops the data up to the current hour (about 3 minutes):
+
+- the newest station hours from the OpenAQ API: 15-minute readings averaged into hours exactly as for the archive, so the values are identical on the hours both have. It needs a free OpenAQ key ([register here](https://explore.openaq.org/register));
+- the last 10 days of crop fires from NASA FIRMS (near-real-time);
+- the Open-Meteo weather forecast for the next 4 days, with the same variables as the ERA5 history, saved to `delhi_weather_forecast.csv` (no key). The pipeline uses it for the hours after the history ends.
+
+```bash
+export OPENAQ_API_KEY=your_free_openaq_key
+export FIRMS_MAP_KEY=your_free_nasa_key
+python download_data.py live
+python main_changes.py
+```
+
+The forecasts for tomorrow, in 2 days and in 3 days are printed near the end of the output and shown at the top of the dashboard. Here the weather inputs are a real forecast, which has errors of its own, so live forecasts, especially 2–3 days ahead, can be somewhat less accurate than the test scores.

@@ -1,0 +1,81 @@
+order_date,effective_from,stage_in_force,change,source
+2022-10-05,2022-10-06,1,Stage I invoked,CAQM order 05.10.2022
+2022-10-19,2022-10-20,2,Stage II invoked,CAQM order 19.10.2022
+2022-10-29,2022-10-30,3,Stage III invoked,CAQM order 29.10.2022
+2022-11-03,2022-11-04,4,Stage IV invoked,CAQM order 03.11.2022
+2022-11-06,2022-11-07,3,Stage IV revoked,CAQM order 06.11.2022
+2022-11-14,2022-11-15,2,Stage III revoked,CAQM order 14.11.2022
+2022-12-04,2022-12-05,3,Stage III invoked,CAQM order 04.12.2022
+2022-12-07,2022-12-08,2,Stage III revoked,CAQM order 07.12.2022
+2022-12-30,2022-12-31,3,Stage III invoked,CAQM orders 30.12.2022 and 31.12.2022
+2023-01-04,2023-01-05,2,Stage III revoked,CAQM order 04.01.2023
+2023-01-06,2023-01-07,3,Stage III invoked,CAQM order 06.01.2023
+2023-01-15,2023-01-16,2,Stage III revoked,CAQM order 15.01.2023
+2023-02-01,2023-02-02,1,Stage II revoked,CAQM order 01.02.2023
+2023-02-16,2023-02-17,2,Stage II invoked,CAQM order 16.02.2023
+2023-03-01,2023-03-02,1,Stage II revoked,CAQM order 01.03.2023
+2023-03-09,2023-03-10,0,Stage I revoked,CAQM order 09.03.2023
+2023-10-06,2023-10-07,1,Stage I invoked,CAQM order 06.10.2023
+2023-10-21,2023-10-22,2,Stage II invoked,CAQM order 21.10.2023
+2023-11-02,2023-11-03,3,Stage III invoked,CAQM order 02.11.2023
+2023-11-05,2023-11-06,4,Stage IV invoked,CAQM order 05.11.2023
+2023-11-18,2023-11-19,3,Stage IV revoked,CAQM order 18.11.2023
+2023-11-28,2023-11-29,2,Stage III revoked,CAQM order 28.11.2023
+2023-12-22,2023-12-23,3,Stage III invoked,CAQM order 22.12.2023
+2024-01-01,2024-01-02,2,Stage III revoked,CAQM order 01.01.2024
+2024-01-14,2024-01-15,3,Stage III invoked,CAQM order 14.01.2024
+2024-01-18,2024-01-19,2,Stage III revoked,CAQM order 18.01.2024
+2024-02-19,2024-02-20,1,Stage II revoked,CAQM order 19.02.2024
+2024-02-27,2024-02-28,0,Stage I revoked,CAQM order 27.02.2024
+2024-10-14,2024-10-15,1,Stage I invoked,CAQM order 14.10.2024
+2024-10-21,2024-10-22,2,Stage II invoked,CAQM order 21.10.2024
+2024-11-14,2024-11-15,3,Stage III invoked,CAQM order 14.11.2024 (in force from 08:00 15.11.2024)
+2024-11-17,2024-11-18,4,Stage IV invoked,CAQM order 17.11.2024 (in force from 08:00 18.11.2024)
+2024-12-05,2024-12-06,2,Stages IV and III revoked,CAQM order 05.12.2024
+2024-12-16,2024-12-17,4,Stages III and IV invoked,CAQM orders 16.12.2024
+2024-12-24,2024-12-25,3,Stage IV revoked,CAQM order 24.12.2024
+2024-12-27,2024-12-28,2,Stage III revoked,CAQM order 27.12.2024
+2025-01-03,2025-01-04,3,Stage III invoked,CAQM order 03.01.2025
+2025-01-05,2025-01-06,2,Stage III revoked,CAQM order 05.01.2025
+2025-01-09,2025-01-10,3,Stage III invoked,CAQM order 09.01.2025
+2025-01-12,2025-01-13,2,Stage III revoked,CAQM order 12.01.2025
+2025-01-15,2025-01-16,4,Stages III and IV invoked,CAQM order 15.01.2025 (Stage IV inferred from the revocation of 16.01.2025)
+2025-01-16,2025-01-17,3,Stage IV revoked,CAQM order 16.01.2025
+2025-01-17,2025-01-18,2,Stage III revoked,CAQM order 17.01.2025
+2025-01-29,2025-01-30,3,Stage III invoked,CAQM order 29.01.2025
+2025-02-03,2025-02-04,2,Stage III revoked,CAQM order 03.02.2025
+2025-02-24,2025-02-25,1,Stage II revoked,CAQM order 24.02.2025
+2025-03-03,2025-03-04,0,Stage I revoked,CAQM order 03.03.2025
+2025-03-07,2025-03-08,1,Stage I invoked,CAQM order 07.03.2025
+2025-03-15,2025-03-16,0,Stage I revoked,CAQM order 15.03.2025
+2025-03-24,2025-03-25,1,Stage I invoked,CAQM order 24.03.2025
+2025-03-29,2025-03-30,0,Stage I revoked,CAQM order 29.03.2025
+2025-04-02,2025-04-03,1,Stage I invoked,CAQM order 02.04.2025
+2025-05-01,2025-05-02,0,Stage I revoked,CAQM order 01.05.2025
+2025-05-16,2025-05-17,1,Stage I invoked,CAQM order 16.05.2025
+2025-05-18,2025-05-19,0,Stage I revoked,CAQM order 18.05.2025
+2025-05-21,2025-05-22,1,Stage I invoked,CAQM order 21.05.2025
+2025-05-23,2025-05-24,0,Stage I revoked,CAQM order 23.05.2025
+2025-06-07,2025-06-08,1,Stage I invoked,CAQM order 07.06.2025
+2025-06-15,2025-06-16,0,Stage I revoked,CAQM order 15.06.2025
+2025-10-14,2025-10-15,1,Stage I invoked,CAQM order 14.10.2025
+2025-10-19,2025-10-20,2,Stage II invoked,CAQM order 19.10.2025
+2025-11-11,2025-11-12,3,Stage III invoked,CAQM order 11.11.2025
+2025-11-26,2025-11-27,2,Stage III revoked,CAQM order 26.11.2025
+2025-12-13,2025-12-14,4,Stages III and IV invoked,CAQM orders 13.12.2025
+2025-12-24,2025-12-25,3,Stage IV revoked,CAQM order 24.12.2025
+2026-01-02,2026-01-03,2,Stage III revoked,CAQM order 02.01.2026
+2026-01-16,2026-01-17,3,Stage III invoked,CAQM order 16.01.2026
+2026-01-17,2026-01-18,4,Stage IV invoked,CAQM order 17.01.2026
+2026-01-20,2026-01-21,3,Stage IV revoked,CAQM order 20.01.2026
+2026-01-22,2026-01-23,2,Stage III revoked,CAQM order 22.01.2026
+2026-02-18,2026-02-19,1,Stage II revoked,CAQM order 18.02.2026
+2026-03-16,2026-03-17,0,Stage I revoked,CAQM order 16.03.2026
+2026-04-16,2026-04-17,1,Stage I invoked,CAQM order 16.04.2026
+2026-05-04,2026-05-05,0,Stage I revoked,CAQM order 04.05.2026
+2026-05-19,2026-05-20,1,Stage I invoked,CAQM order 19.05.2026
+2026-05-29,2026-05-30,0,Stage I revoked,CAQM order 29.05.2026
+2026-10-21,2026-10-22,1,Stage I invoked,news reports 21.10.2026
+2026-11-02,2026-11-03,2,Stage II invoked,news reports 02.11.2026
+2026-11-06,2026-11-07,3,Stage III invoked,news reports 06.11.2026 (ANI)
+2026-11-17,2026-11-18,2,Stage III revoked,news reports 17.11.2026 (ANI)

@@ -1,5 +1,7 @@
 """Shared helpers for the Delhi AQI pipeline (main_changes.py)."""
 
+import os
+
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, RegressorMixin
@@ -100,14 +102,29 @@ WEATHER_DETAIL = ["boundary_layer_m", "wind_speed_ms", "wind_u_ms", "wind_v_ms",
 LOW_MIXING_M = 300  # boundary layer below this traps smoke near the ground
 
 
-def add_target_window_weather(df, weather_file, horizon):
+def load_weather(history_file, forecast_file=None):
+    """Hourly weather: the ERA5 history, then (if the file exists) the
+    Open-Meteo forecast for the hours after it. Where both have an hour, the
+    history is kept. Hours missing from both stay as NaN rows."""
+    weather = pd.read_csv(history_file, parse_dates=["date"]).set_index("date")
+    if forecast_file and os.path.exists(forecast_file):
+        forecast = pd.read_csv(forecast_file, parse_dates=["date"]).set_index("date")
+        weather = pd.concat([weather, forecast[forecast.index > weather.index.max()]])
+    return weather.asfreq("h")
+
+
+def add_target_window_weather(df, weather, horizon):
     """Add the average weather over the hours being forecast (t+1 .. t+horizon).
 
-    In live use these values come from a weather forecast. When training on
-    history, the observed weather stands in for that forecast, so scores are
-    a best case: real weather forecasts have some error of their own.
+    `weather` is a CSV path or a frame from load_weather. In live use the
+    coming hours come from a weather forecast. When training on history, the
+    observed weather stands in for that forecast, so scores are a best case:
+    real weather forecasts have some error of their own.
     """
-    weather = pd.read_csv(weather_file, parse_dates=["date"]).set_index("date")
+    if isinstance(weather, pd.DataFrame):
+        weather = weather.copy()
+    else:
+        weather = pd.read_csv(weather, parse_dates=["date"]).set_index("date").asfreq("h")
     # Wind direction is circular (359° is next to 1°), so split it into
     # east-west (u) and north-south (v) components before averaging.
     radians = np.radians(weather["wind_dir_deg"])
@@ -136,6 +153,25 @@ def add_target_window_weather(df, weather_file, horizon):
         blh.where(blh < LOW_MIXING_M).rolling(horizon, min_periods=1).count().shift(-horizon)
     )
     upcoming[f"precip_mm_last{horizon}h"] = weather["precip_mm"].rolling(horizon).sum()
+
+    # Forecasts more than a day ahead: each day's weather on its own, and the
+    # target day (the 24 hours the forecast AQI averages) in two halves, so a
+    # calm last day is not hidden by breezy days before it. Lowered the
+    # cross-validation error of the 3-day forecast; neutral at 2 days.
+    if horizon > 24:
+        for day in range(1, horizon // 24 + 1):
+            end = 24 * day  # hours t+end-23 .. t+end
+            for key in WEATHER_DETAIL + ["precip_mm", "cloud_cover_pct"]:
+                block = weather[key].rolling(24)
+                block = block.sum() if key == "precip_mm" else block.mean()
+                upcoming[f"{key}_day{day}"] = block.shift(-end)
+            upcoming[f"boundary_layer_m_min_day{day}"] = blh.rolling(24).min().shift(-end)
+            upcoming[f"low_mixing_hours_day{day}"] = (
+                blh.where(blh < LOW_MIXING_M).rolling(24, min_periods=1).count().shift(-end)
+            )
+        for key in WEATHER_DETAIL:
+            upcoming[f"{key}_target_day_first12h"] = weather[key].rolling(12).mean().shift(-(horizon - 12))
+            upcoming[f"{key}_target_day_last12h"] = weather[key].rolling(12).mean().shift(-horizon)
     return df.merge(upcoming.reset_index(), on="date", how="left")
 
 
