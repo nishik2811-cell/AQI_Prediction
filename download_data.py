@@ -5,7 +5,8 @@ Download the raw data used by main_changes.py.
     python download_data.py stations   # PM2.5 / PM10 from Delhi's monitoring stations
     python download_data.py weather    # hourly weather
     python download_data.py fires      # crop-fire detections (needs a free NASA key, ~25 min)
-    python download_data.py live       # top up to this hour + 3-day weather forecast (~3 min)
+    python download_data.py cams       # CAMS PM2.5 / PM10 history and forecast (seconds)
+    python download_data.py live       # top up to this hour + 3-day weather and CAMS forecasts (~3 min)
 
 Sources
 - Stations: CPCB / DPCC / IMD / IITM monitoring stations, from the OpenAQ
@@ -16,6 +17,10 @@ Sources
   Vonter/india-cpcb-aqi for 2022 (ODbL) and Riyan-Aggarwal/delhi_pollution_level
   for 2023-2025. Where sources share an hour, OpenAQ is kept.
 - Weather: ERA5 reanalysis via the Open-Meteo archive API (CC BY 4.0).
+- Pollution forecast: CAMS global atmospheric composition forecasts
+  (Copernicus / ECMWF) of PM2.5 and PM10 for Delhi, via the Open-Meteo
+  air-quality API (no key). Available from August 2022; past hours are the
+  forecasts' first hours, the coming 4 days a real forecast.
 - Live use (`live`): the archives above run a few days behind, so this adds
   the latest station hours from the OpenAQ API (free key from
   https://explore.openaq.org/register, then  export OPENAQ_API_KEY=your_key),
@@ -49,6 +54,8 @@ STATION_HOURLY_FILE = "delhi_stations_hourly.csv.gz"
 WEATHER_FILE = "delhi_weather.csv"
 FIRES_FILE = "delhi_fires.csv"
 WEATHER_FORECAST_FILE = "delhi_weather_forecast.csv"
+CAMS_FILE = "delhi_cams.csv"
+CAMS_START = dt.date(2022, 8, 1)
 OPENAQ_API = "https://api.openaq.org/v3"
 
 # site -> (name, OpenAQ location ids). Some sites were listed under a second
@@ -493,10 +500,30 @@ def update_fires_recent():
     print(f"Saved → {FIRES_FILE} (last 10 days from FIRMS near-real-time)")
 
 
+def download_cams():
+    """CAMS PM2.5, PM10 and dust over Delhi (µg/m³), August 2022 to 4 days ahead."""
+    parts, start = [], CAMS_START
+    last_day = dt.date.today() + dt.timedelta(days=4)
+    while start <= last_day:
+        end = min(dt.date(start.year, 12, 31), last_day)
+        url = ("https://air-quality-api.open-meteo.com/v1/air-quality?"
+               + urllib.parse.urlencode({**DELHI, "hourly": "pm2_5,pm10,dust", "timezone": "GMT",
+                                         "start_date": start, "end_date": end}))
+        parts.append(pd.DataFrame(json.loads(get(url))["hourly"]))
+        start = end + dt.timedelta(days=1)
+        time.sleep(1)
+    cams = pd.concat(parts).rename(columns={"time": "date"})
+    cams["date"] = pd.to_datetime(cams["date"])
+    cams = cams.dropna(subset=["pm2_5"])
+    cams.to_csv(CAMS_FILE, index=False)
+    print(f"Saved → {CAMS_FILE} ({cams['date'].min():%Y-%m-%d} to {cams['date'].max():%Y-%m-%d %H:%M} UTC)")
+
+
 def download_live():
     update_stations_recent()
     update_fires_recent()
     download_weather_forecast()
+    download_cams()
 
 
 if __name__ == "__main__":
@@ -507,5 +534,7 @@ if __name__ == "__main__":
         download_weather()
     if what in ("fires", "all"):
         download_fires()
+    if what in ("cams", "all"):
+        download_cams()
     if what == "live":
         download_live()

@@ -1,0 +1,94 @@
+# Keeps the dashboard's forecast cards up to date.
+#
+# Every 3 hours: download the newest station hours, fires and weather forecast,
+# and make new forecasts with the saved models (a few minutes).
+# Every Sunday night (and whenever the saved models are missing): also refresh
+# the weather history and retrain everything (about 30-40 minutes).
+#
+# Needs two repository secrets (Settings → Secrets and variables → Actions):
+#   OPENAQ_API_KEY  free key from https://explore.openaq.org/register
+#   FIRMS_MAP_KEY   free key from https://firms.modaps.eosdis.nasa.gov/api/map_key/
+#
+# The topped-up data and the trained models are kept in the Actions cache, not
+# committed; only data.js is committed, so the repository stays small.
+
+name: Update forecast
+
+on:
+  schedule:
+    - cron: "23 */3 * * *"   # every 3 hours (UTC)
+    - cron: "41 20 * * 0"    # Sunday 20:41 UTC (Monday 02:11 IST): full retrain
+  workflow_dispatch:
+    inputs:
+      retrain:
+        description: "Retrain the models (about 35 minutes)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-forecast
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Restore data and models from the last run
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            delhi_stations_hourly.csv.gz
+            delhi_fires.csv
+            delhi_weather.csv
+            aqi_forecast_model.joblib
+          key: aqi-state-${{ github.run_id }}
+          restore-keys: aqi-state-
+
+      - name: Download the newest data
+        env:
+          OPENAQ_API_KEY: ${{ secrets.OPENAQ_API_KEY }}
+          FIRMS_MAP_KEY: ${{ secrets.FIRMS_MAP_KEY }}
+        run: python download_data.py live
+
+      - name: Forecast (or retrain)
+        run: |
+          if [ "${{ github.event.schedule }}" = "41 20 * * 0" ] || [ "${{ inputs.retrain }}" = "true" ] \
+             || [ ! -f aqi_forecast_model.joblib ]; then
+            python download_data.py weather
+            python main_changes.py
+          else
+            python main_changes.py --forecast-only
+          fi
+
+      - name: Save data and models for the next run
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            delhi_stations_hourly.csv.gz
+            delhi_fires.csv
+            delhi_weather.csv
+            aqi_forecast_model.joblib
+          key: aqi-state-${{ github.run_id }}
+
+      - name: Commit the new forecast
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data.js
+          if git diff --cached --quiet; then echo "No change"; exit 0; fi
+          git commit -m "Update forecast ($(date -u +'%Y-%m-%d %H:%M') UTC)"
+          git pull --rebase
+          git push

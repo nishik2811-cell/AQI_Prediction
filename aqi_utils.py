@@ -193,6 +193,33 @@ def add_fire_features(df, fires_file):
     return df.merge(recent.reset_index(), on="date", how="left")
 
 
+def add_cams_features(df, cams_file, horizon):
+    """Add the CAMS pollution forecast (Copernicus atmosphere model, via
+    Open-Meteo): its average PM2.5 and PM10 over the target day (the 24 hours
+    the AQI at t+horizon averages) and over the last 24 hours, and the change
+    it expects between them; plus dust over the target day. CAMS misses some
+    of Delhi's local pollution, but it simulates smoke and dust blowing in.
+
+    Hours before CAMS data starts (August 2022) get -1, "unknown", which the
+    trees can tell apart from any real value.
+    """
+    cams = pd.read_csv(cams_file, parse_dates=["date"]).set_index("date").asfreq("h")
+    out = pd.DataFrame(index=cams.index)
+    for key in ("pm2_5", "pm10"):
+        day = cams[key].rolling(24).mean()
+        target = day.shift(-horizon)
+        out[f"cams_{key}_target_day"] = target
+        out[f"cams_{key}_last24h"] = day
+        out[f"cams_{key}_change"] = np.log(target + 1) - np.log(day + 1)
+    out["cams_dust_target_day"] = cams["dust"].rolling(24).mean().shift(-horizon)
+    out.index.name = "date"
+    df = df.merge(out.reset_index(), on="date", how="left")
+    columns = list(out.columns)
+    unknown = df["date"] < cams.index.min() + pd.Timedelta(hours=24)
+    df.loc[unknown, columns] = df.loc[unknown, columns].fillna(-1)
+    return df
+
+
 def aqi_from_averages(pm25_24h, pm10_24h):
     """CPCB AQI from 24-hour average PM2.5 and PM10 (arrays), 0-500."""
     pm25 = np.maximum(np.asarray(pm25_24h, dtype=float), 0)

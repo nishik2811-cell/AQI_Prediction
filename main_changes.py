@@ -7,9 +7,15 @@ Delhi AQI pipeline
 5. Dashboard data (data.js)
 
 Input files come from download_data.py (already included in the repo).
+
+    python main_changes.py                  # everything: clean, train, test, forecast (~20 min)
+    python main_changes.py --forecast-only  # new forecasts from the saved models (~1 min);
+                                            # updates only the forecast cards in data.js
 """
 
 import json
+import os
+import sys
 
 import joblib
 import matplotlib.pyplot as plt
@@ -29,6 +35,7 @@ from aqi_utils import (
     get_pm10_subindex,
     get_pm25_subindex,
     load_weather,
+    add_cams_features,
 )
 
 # ============================================================
@@ -39,6 +46,7 @@ STATIONS_FILE = "delhi_stations.csv"
 WEATHER_FILE = "delhi_weather.csv"
 WEATHER_FORECAST_FILE = "delhi_weather_forecast.csv"  # from `python download_data.py live`
 FIRES_FILE = "delhi_fires.csv"
+CAMS_FILE = "delhi_cams.csv"  # CAMS pollution forecast, from `python download_data.py cams`
 CITY_FILE = "delhi_aqi_final.csv"
 MODEL_FILE = "aqi_forecast_model.joblib"
 
@@ -61,6 +69,9 @@ FORECAST_HORIZONS = (24, 48, 72)  # also trained and tested: 2 and 3 days ahead
 # incl. boundary-layer height) and crop fires over the last 24 hours.
 USE_WEATHER_FORECAST = True
 USE_FIRES = True
+# Use the CAMS pollution forecast (Copernicus atmosphere model) for the target
+# day. Lowered the error at every horizon in cross-validation on 2023-2025.
+USE_CAMS = True
 
 # Delhi's air has changed over the decade (far less crop burning since 2024),
 # so recent years count more in training: a reading's weight halves for every
@@ -253,7 +264,7 @@ band_names = [name for _, name in AQI_BANDS]
 band_index = lambda values: np.array([band_names.index(aqi_band(v)) for v in values])
 
 
-weather_columns = {}  # horizon -> the weather-forecast inputs
+weather_columns = {}  # horizon -> the weather and CAMS forecast inputs
 
 
 def forecast_dataset(horizon):
@@ -271,6 +282,8 @@ def forecast_dataset(horizon):
     before = set(d.columns)
     if USE_WEATHER_FORECAST:
         d = add_target_window_weather(d, weather, horizon)
+    if USE_CAMS:
+        d = add_cams_features(d, CAMS_FILE, horizon)
     weather_columns[horizon] = [c for c in d.columns if c not in before]
     if USE_FIRES:
         d = add_fire_features(d, FIRES_FILE)
@@ -326,7 +339,7 @@ def train_and_test(horizon):
     print(f"Features: {X.shape[1]}  |  usable hours: {len(X):,}")
     print(f"Train: {row_dates.iloc[0]:%Y-%m-%d} to {row_dates.iloc[n - 1]:%Y-%m-%d}  |  "
           f"test: {r['test_dates'].iloc[0]:%Y-%m-%d} to {r['test_dates'].iloc[-1]:%Y-%m-%d}")
-    print(f"Weather / fires used  : {USE_WEATHER_FORECAST} / {USE_FIRES}")
+    print(f"Weather / fires / CAMS: {USE_WEATHER_FORECAST} / {USE_FIRES} / {USE_CAMS}")
     print(f"Train / test rows     : {n} / {len(X_test)}")
     print(f"Model    MAE / R2     : {r['mae']:.2f} / {r['r2']:.3f}")
     print(f"Baseline MAE / R2     : {r['baseline_mae']:.2f} / {r['baseline_r2']:.3f}  (AQI stays the same)")
@@ -338,23 +351,76 @@ def train_and_test(horizon):
     # The scores above come from the 80/20 split. For live use, retrain on
     # every hour we have, so the model has seen the most recent behaviour.
     r["final_model"] = make_model().fit(X, y, pm, sample_weight=recency_weights(row_dates))
-    latest_features = latest[list(X.columns)]
+    r.update(forecast_latest(horizon, r["final_model"], list(X.columns), latest))
+    return r
+
+
+def forecast_latest(horizon, model, columns, latest):
+    """Forecast from the newest hour with data (skipped if the weather
+    forecast for that window is missing)."""
+    latest_features = latest[columns]
     target_time_ist = latest["date"].iloc[0] + pd.Timedelta(hours=horizon) + IST_OFFSET
-    missing = [c for c in latest_features.columns if latest_features[c].isna().any()]
+    missing = [c for c in columns if latest_features[c].isna().any()]
     if any(c in weather_columns[horizon] for c in missing):
-        r["latest_forecast"] = None
-        print("Latest forecast       : skipped (weather for the forecast window is missing: "
+        forecast = None
+        print(f"Latest {horizon}h forecast : skipped (weather or CAMS forecast for the window is missing: "
               "run `python download_data.py live`)")
     else:
         # Other gaps (e.g. a station outage 3 days ago) the trees can work around.
-        r["latest_forecast"] = float(np.clip(r["final_model"].predict(latest_features)[0], 0, 500))
-        print(f"Latest forecast       : AQI {r['latest_forecast']:.0f} ({aqi_band(r['latest_forecast'])}) "
+        forecast = float(np.clip(model.predict(latest_features)[0], 0, 500))
+        print(f"Latest {horizon}h forecast : AQI {forecast:.0f} ({aqi_band(forecast)}) "
               f"for {target_time_ist:%Y-%m-%d %H:%M} IST"
               + (f"  (missing inputs: {', '.join(missing)})" if missing else ""))
-    r["latest_target_time_ist"] = f"{target_time_ist:%Y-%m-%d %H:%M}"
-    r["latest_time_ist"] = f"{latest['date'].iloc[0] + IST_OFFSET:%Y-%m-%d %H:%M}"
-    r["latest_aqi_now"] = float(latest["aqi_now"].iloc[0])
-    return r
+    return {
+        "latest_forecast": forecast,
+        "latest_target_time_ist": f"{target_time_ist:%Y-%m-%d %H:%M}",
+        "latest_time_ist": f"{latest['date'].iloc[0] + IST_OFFSET:%Y-%m-%d %H:%M}",
+        "latest_aqi_now": float(latest["aqi_now"].iloc[0]),
+    }
+
+
+def live_section(results):
+    """The dashboard's forecast cards (null where the weather forecast for that
+    window is missing: run `python download_data.py live` first)."""
+    first = results[min(results)]
+    return {
+        "data_until_ist": first["latest_time_ist"],
+        "aqi_now": round(first["latest_aqi_now"]),
+        "band_now": aqi_band(first["latest_aqi_now"]),
+        "forecasts": [
+            {
+                "hours": h,
+                "target_time_ist": r["latest_target_time_ist"],
+                "aqi": None if r["latest_forecast"] is None else round(r["latest_forecast"]),
+                "band": None if r["latest_forecast"] is None else aqi_band(r["latest_forecast"]),
+                "typical_error": round(r["mae"]),
+            }
+            for h, r in sorted(results.items())
+        ],
+    }
+
+
+# Quick mode (used by the scheduled GitHub Action): reuse the saved models and
+# their test scores, only make new forecasts and update the forecast cards.
+if "--forecast-only" in sys.argv:
+    if not (os.path.exists(MODEL_FILE) and os.path.exists("data.js")):
+        sys.exit(f"--forecast-only needs {MODEL_FILE} and data.js: run the full pipeline first")
+    saved = joblib.load(MODEL_FILE)
+    with open("data.js", encoding="utf-8") as f:
+        dashboard = json.loads(f.read().strip().removeprefix("const DATA = ").removesuffix(";"))
+    test_mae = {row["hours"]: row["mae"] for row in dashboard["horizons"]}
+    live = {}
+    for h, saved_model in saved["models"].items():
+        *_, latest = forecast_dataset(h)
+        if missing := set(saved_model["features"]) - set(latest.columns):
+            sys.exit(f"The saved {h}h model needs inputs this code no longer makes ({sorted(missing)[:3]}...): "
+                     "run the full pipeline")
+        live[h] = {"mae": test_mae[h], **forecast_latest(h, saved_model["model"], saved_model["features"], latest)}
+    dashboard["live"] = live_section(live)
+    with open("data.js", "w", encoding="utf-8") as f:
+        f.write("const DATA = " + json.dumps(dashboard, ensure_ascii=False) + ";\n")
+    print("Forecast cards updated → data.js")
+    sys.exit(0)
 
 
 results = {h: train_and_test(h) for h in FORECAST_HORIZONS}
@@ -474,6 +540,7 @@ dashboard = {
     "horizon_hours": FORECAST_HORIZON,
     "uses_weather_forecast": USE_WEATHER_FORECAST,
     "uses_fires": USE_FIRES,
+    "uses_cams": USE_CAMS,
     "mae": round(mae, 2),
     "r2": round(r2, 3),
     "baseline_mae": round(baseline_mae, 2),
@@ -496,23 +563,8 @@ dashboard = {
         }
         for h, r in results.items()
     ],
-    # live forecasts from the newest hour (null where the weather forecast
-    # for that window is missing: run `python download_data.py live` first)
-    "live": {
-        "data_until_ist": main["latest_time_ist"],
-        "aqi_now": round(main["latest_aqi_now"]),
-        "band_now": aqi_band(main["latest_aqi_now"]),
-        "forecasts": [
-            {
-                "hours": h,
-                "target_time_ist": r["latest_target_time_ist"],
-                "aqi": None if r["latest_forecast"] is None else round(r["latest_forecast"]),
-                "band": None if r["latest_forecast"] is None else aqi_band(r["latest_forecast"]),
-                "typical_error": round(r["mae"]),
-            }
-            for h, r in results.items()
-        ],
-    },
+    # live forecasts from the newest hour
+    "live": live_section(results),
     "train_start": f"{dates.iloc[0]:%Y-%m-%d}",
     "test_start": f"{test_dates.iloc[0]:%Y-%m-%d}",
     "test_end": f"{test_dates.iloc[-1]:%Y-%m-%d}",

@@ -1,0 +1,6 @@
+pandas>=3.0
+numpy>=2.0
+scikit-learn>=1.8
+matplotlib>=3.9
+joblib>=1.4
+pyarrow>=20

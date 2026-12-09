@@ -217,7 +217,7 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
   <div class="wrap">
     <div class="eyebrow"><span class="dot"></span> Delhi, <span id="heroPeriod">2016 – 2026</span> · <span id="heroStations">34</span> official monitoring stations</div>
    <h1>We built a model to forecast <span class="accent">Delhi's Air Quality</span> a day before it happens.</h1>
-    <p class="hero-sub">Ten years of hourly readings from Delhi's government monitoring stations, cleaned of sensor glitches, combined with the weather forecast and satellite-detected crop fires, and turned into a gradient-boosted model that forecasts the official Air Quality Index <span id="heroHorizon">24 hours</span> ahead — off by an average of <span id="heroMAE">41</span> points on the 0–500 scale, and <span id="heroGain">38%</span> more accurate than assuming tomorrow will be like today.</p>
+    <p class="hero-sub">Ten years of hourly readings from Delhi's government monitoring stations, cleaned of sensor glitches, combined with the weather forecast, a pollution forecast and satellite-detected crop fires, and turned into a gradient-boosted model that forecasts the official Air Quality Index <span id="heroHorizon">24 hours</span> ahead — off by an average of <span id="heroMAE">41</span> points on the 0–500 scale, and <span id="heroGain">38%</span> more accurate than assuming tomorrow will be like today.</p>
 
     <div class="spectrum-bar" id="heroSpectrum"></div>
     <div class="spectrum-labels">
@@ -252,7 +252,7 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
         <div>
           <h3>Collect the data</h3>
           <p>Hourly PM2.5 and PM10 from Delhi's CPCB, DPCC, IMD and IITM monitoring stations (via OpenAQ, plus CPCB's own data repository for 2022–2025), hourly weather (ERA5) and satellite fire detections over Punjab and Haryana (NASA FIRMS).</p>
-          <div class="tagrow"><span class="tag">pm2.5 · pm10</span><span class="tag">weather</span><span class="tag">crop fires</span></div>
+          <div class="tagrow"><span class="tag">pm2.5 · pm10</span><span class="tag">weather</span><span class="tag">crop fires</span><span class="tag">CAMS</span></div>
         </div>
       </div>
       <div class="pstep reveal">
@@ -273,7 +273,7 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
         <div class="pnum">04</div>
         <div>
           <h3>Engineer the features</h3>
-          <p>Add time-of-day and season as smooth cyclical signals, lagged and rolling pollution history, the weather expected over the next day and yesterday's crop fires — using only what would be known at that hour.</p>
+          <p>Add time-of-day and season as smooth cyclical signals, lagged and rolling pollution history, the weather and the CAMS pollution forecast expected over the next day and yesterday's crop fires — using only what would be known at that hour.</p>
         </div>
       </div>
       <div class="pstep reveal">
@@ -390,7 +390,7 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
 
 <footer>
   <div class="wrap">
-    <p>AQI follows the CPCB method: 24-hour average PM2.5 and PM10, capped at 500, from the median of Delhi's monitoring stations. The model averages three gradient-boosted tree forecasts of the AQI 24 hours ahead (one direct, two via tomorrow's average PM2.5 and PM10 and the CPCB formula) from the current hour's readings, AQI history, rolling averages, cyclical time features, the weather expected over the next day and recent crop fires, split chronologically so the test set is genuinely unseen future data. Data: CPCB / DPCC / IMD / IITM stations via OpenAQ and the CPCB data repository (2022 via the Vonter/india-cpcb-aqi archive, ODbL; 2023–2025 via Riyan-Aggarwal/delhi_pollution_level); weather: ERA5 via Open-Meteo (CC BY 4.0); fires: NASA FIRMS (MODIS).</p>
+    <p>AQI follows the CPCB method: 24-hour average PM2.5 and PM10, capped at 500, from the median of Delhi's monitoring stations. The model averages three gradient-boosted tree forecasts of the AQI 24 hours ahead (one direct, two via tomorrow's average PM2.5 and PM10 and the CPCB formula) from the current hour's readings, AQI history, rolling averages, cyclical time features, the weather and CAMS pollution forecast for the next day and recent crop fires, split chronologically so the test set is genuinely unseen future data. Data: CPCB / DPCC / IMD / IITM stations via OpenAQ and the CPCB data repository (2022 via the Vonter/india-cpcb-aqi archive, ODbL; 2023–2025 via Riyan-Aggarwal/delhi_pollution_level); weather: ERA5 and forecasts via Open-Meteo (CC BY 4.0); pollution forecast: Copernicus Atmosphere Monitoring Service (CAMS) via Open-Meteo; fires: NASA FIRMS (MODIS).</p>
     <div class="foot-links">
       <span>delhi_stations_hourly.csv.gz + delhi_weather.csv + delhi_fires.csv → cleaning → citywide series → next-day forecast</span>
     </div>
