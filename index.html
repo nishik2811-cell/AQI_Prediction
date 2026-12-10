@@ -216,8 +216,8 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
 <header class="hero">
   <div class="wrap">
     <div class="eyebrow"><span class="dot"></span> Delhi, <span id="heroPeriod">2016 – 2026</span> · <span id="heroStations">34</span> official monitoring stations</div>
-   <h1>We built a model to forecast <span class="accent">Delhi's Air Quality</span> a day before it happens.</h1>
-    <p class="hero-sub">Ten years of hourly readings from Delhi's government monitoring stations, cleaned of sensor glitches, combined with the weather forecast, a pollution forecast and satellite-detected crop fires, and turned into a gradient-boosted model that forecasts the official Air Quality Index <span id="heroHorizon">24 hours</span> ahead — off by an average of <span id="heroMAE">41</span> points on the 0–500 scale, and <span id="heroGain">38%</span> more accurate than assuming tomorrow will be like today.</p>
+   <h1>We built a model to forecast <span class="accent">Delhi's Air Quality</span> up to three days before it happens.</h1>
+    <p class="hero-sub">Ten years of hourly readings from Delhi's government monitoring stations, cleaned of sensor glitches, combined with the weather forecast, a pollution forecast and satellite-detected crop fires, and turned into a gradient-boosted model that forecasts the official Air Quality Index 1, 2 and 3 days ahead. For tomorrow (<span id="heroHorizon">24 hours</span> ahead) it is off by an average of <span id="heroMAE">20</span> points on the 0–500 scale, <span id="heroGain">32%</span> more accurate than assuming the air will stay as it is; three days ahead, by <span id="heroMAE3">26</span> points (<span id="heroGain3">38%</span> more accurate).</p>
 
     <div class="spectrum-bar" id="heroSpectrum"></div>
     <div class="spectrum-labels">
@@ -243,7 +243,7 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
   <div class="wrap">
     <div class="section-head reveal">
       <div class="section-tag">01 — What this project does</div>
-      <h2>From raw station feeds to a next-day forecast</h2>
+      <h2>From raw station feeds to a 3-day forecast</h2>
       <p class="section-desc">Five stages, run in order, turn noisy hourly readings from dozens of monitoring stations into a working predictor of Delhi's Air Quality Index.</p>
     </div>
     <div class="pipeline">
@@ -392,7 +392,7 @@ footer .credits{margin-top:28px;padding-top:22px;border-top:1px solid var(--line
   <div class="wrap">
     <p>AQI follows the CPCB method: 24-hour average PM2.5 and PM10, capped at 500, from the median of Delhi's monitoring stations. The model averages three gradient-boosted tree forecasts of the AQI 24 hours ahead (one direct, two via tomorrow's average PM2.5 and PM10 and the CPCB formula) from the current hour's readings, AQI history, rolling averages, cyclical time features, the weather and CAMS pollution forecast for the next day and recent crop fires, split chronologically so the test set is genuinely unseen future data. Data: CPCB / DPCC / IMD / IITM stations via OpenAQ and the CPCB data repository (2022 via the Vonter/india-cpcb-aqi archive, ODbL; 2023–2025 via Riyan-Aggarwal/delhi_pollution_level); weather: ERA5 and forecasts via Open-Meteo (CC BY 4.0); pollution forecast: Copernicus Atmosphere Monitoring Service (CAMS) via Open-Meteo; fires: NASA FIRMS (MODIS).</p>
     <div class="foot-links">
-      <span>delhi_stations_hourly.csv.gz + delhi_weather.csv + delhi_fires.csv → cleaning → citywide series → next-day forecast</span>
+      <span>delhi_stations_hourly.csv.gz + delhi_weather.csv + delhi_fires.csv → cleaning → citywide series → 1, 2 and 3-day forecasts</span>
     </div>
     <div class="credits">Made by Nishita Kumari, Shaurya Srivastava, Gauri Bansal, Sarvendra V. Balraj Singh &amp; Atharva Singh — built to make Delhi's air a little easier to read.</div>
   </div>
@@ -456,6 +456,11 @@ const horizonText = DATA.horizon_hours === 1 ? 'one hour' : DATA.horizon_hours +
 document.getElementById('heroHorizon').textContent = horizonText;
 document.getElementById('heroMAE').textContent = Math.round(DATA.mae);
 document.getElementById('heroGain').textContent = gain;
+const h72 = (DATA.horizons || []).find(r => r.hours === 72);
+if (h72) {
+  document.getElementById('heroMAE3').textContent = Math.round(h72.mae);
+  document.getElementById('heroGain3').textContent = Math.round(100 * (1 - h72.mae / h72.baseline_mae)) + '%';
+}
 
 // ---- live forecasts ----
 (function(){

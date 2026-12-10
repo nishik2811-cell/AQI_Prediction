@@ -1,6 +1,6 @@
 # Delhi AQI Prediction
 
-A machine-learning pipeline that **forecasts Delhi's official Air Quality Index (AQI) 24 hours ahead** from ten years of hourly PM2.5 and PM10 readings from Delhi's government monitoring stations, the weather, and satellite-detected crop fires, paired with a static, data-driven dashboard that walks through the cleaning, the patterns in the data, and the model results.
+A machine-learning pipeline that **forecasts Delhi's official Air Quality Index (AQI) 1, 2 and 3 days ahead** from ten years of hourly PM2.5 and PM10 readings from Delhi's government monitoring stations, the weather, and satellite-detected crop fires, paired with a static, data-driven dashboard that walks through the cleaning, the patterns in the data, and the model results.
 
 ![Dashboard overview](images/dashboard_hero.png)
 
