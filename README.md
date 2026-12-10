@@ -214,7 +214,7 @@ The forecasts for tomorrow, in 2 days and in 3 days are printed near the end of 
 `.github/workflows/update-forecast.yml` keeps the dashboard current without a computer running:
 
 - **every 3 hours:** downloads the newest data (`download_data.py live`) and makes new forecasts with the saved models (a few minutes);
-- **every Sunday night** (and the first time, when there are no saved models yet): also refreshes the weather history and retrains everything (about 35 minutes).
+- **every Sunday night** (and the first time, when there are no saved models yet): also refreshes the weather history and retrains everything (about 10 minutes on GitHub's machines).
 
 The topped-up data and the models are kept in the Actions cache, and only `data.js` is committed, so the repository stays small. To switch it on:
 

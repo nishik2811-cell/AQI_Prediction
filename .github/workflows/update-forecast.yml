@@ -3,7 +3,7 @@
 # Every 3 hours: download the newest station hours, fires and weather forecast,
 # and make new forecasts with the saved models (a few minutes).
 # Every Sunday night (and whenever the saved models are missing): also refresh
-# the weather history and retrain everything (about 30-40 minutes).
+# the weather history and retrain everything (about 10 minutes on GitHub).
 #
 # Needs two repository secrets (Settings → Secrets and variables → Actions):
 #   OPENAQ_API_KEY  free key from https://explore.openaq.org/register
@@ -21,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       retrain:
-        description: "Retrain the models (about 35 minutes)"
+        description: "Retrain the models (about 10 minutes)"
         type: boolean
         default: false
 
@@ -90,5 +90,5 @@ jobs:
           git add data.js
           if git diff --cached --quiet; then echo "No change"; exit 0; fi
           git commit -m "Update forecast ($(date -u +'%Y-%m-%d %H:%M') UTC)"
-          git pull --rebase
+          git pull --rebase --autostash
           git push
